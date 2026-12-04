@@ -1,0 +1,1301 @@
+#!/bin/sh
+#
+# autosort - sort the files of a directory into folders named after their
+#            extension, safely and reversibly.
+#
+#   DIR/
+#   |-- 00_sorted/                one "<extension>_<category>" folder per type
+#   |   |-- mp3_audio/
+#   |   |-- pdf_documents/
+#   |   `-- zip_archives/
+#   |-- 01_inbox/                 optional drop folder, sorted too when present
+#   |-- 99_unknown/               files with no / an unregistered extension
+#   `-- Personal/                 your own folders are never touched
+#
+# Safety model
+#   * Only regular files located directly in DIR and DIR/01_inbox are moved
+#     (plus files in DIR/99_unknown whose extension has been registered
+#     since). Sub-directories, hidden files, symbolic links and special
+#     files are never touched.
+#   * Nothing is ever overwritten or deleted. On a name clash the file gets a
+#     numeric suffix (name_1.ext); the destination name is reserved atomically
+#     before the move.
+#   * System directories, home directories themselves, hidden directories,
+#     version-controlled projects and autosort's own folders are refused.
+#   * Partial downloads (.part, .crdownload, ...) are left where they are.
+#   * Every move is written to a journal before it happens, so that
+#     "autosort -u" can put everything back.
+#   * Plain POSIX sh: no bashisms, no "local", no GNU-only options, so it
+#     does not depend on which shell /bin/sh happens to be.
+#
+# Files
+#   ${XDG_CONFIG_HOME:-~/.config}/autosort/extensions.conf   your extensions
+#   ${XDG_STATE_HOME:-~/.local/state}/autosort/journal/      undo journals
+
+set -u
+
+LC_ALL=C
+export LC_ALL
+CDPATH=
+NL='
+'
+TAB=$(printf '\t')
+IFS=" $TAB$NL"
+
+PROG=autosort
+VERSION=1.0.0
+
+SORTED_DIR=00_sorted
+INBOX_DIR=01_inbox
+UNKNOWN_DIR=99_unknown
+JOURNAL_KEEP=30
+
+ACTION=
+ARG_DIR=
+ARG_EXT=
+DRY_RUN=0
+QUIET=0
+INTERRUPTED=0
+LOCK_HELD=0
+TMP_FILE=
+PENDING=
+PENDING_SRC=
+JOURNAL=
+JOURNAL_ENTRIES=0
+AS_EXTS=
+UNK_EXTS=
+DRY_PLANNED=$NL
+N_SORTED=0
+N_UNKNOWN=0
+N_NOEXT=0
+N_SKIPPED=0
+N_FAILED=0
+
+# ----------------------------------------------------------------------------
+# Messages
+# ----------------------------------------------------------------------------
+
+say()  { [ "$QUIET" = 1 ] || printf '%s\n' "$*"; }
+line() { [ "$QUIET" = 1 ] || printf '  %-9s %s\n' "$1" "$2"; }
+warn() { printf '%s: warning: %s\n' "$PROG" "$*" >&2; }
+err()  { printf '%s: error: %s\n' "$PROG" "$*" >&2; }
+die()  { err "$@"; exit 1; }
+
+usage_die() {
+    err "$@"
+    printf "Try '%s -h' for more information.\n" "$PROG" >&2
+    exit 2
+}
+
+usage() {
+    cat <<EOF
+$PROG $VERSION - sort the files of a directory into per-extension folders
+
+Usage:
+  $PROG [-p] [-q] -d DIR     sort the files found in DIR
+  $PROG [-p] -u              undo the most recent sort
+  $PROG -a .EXT CATEGORY     register an extension
+  $PROG -e .EXT CATEGORY     change the category of an extension
+  $PROG -r .EXT              unregister an extension
+  $PROG -l                   list the registered extensions
+  $PROG -s .EXT              show where an extension is sorted
+  $PROG -h | -V              show this help | the version
+
+Options:
+  -p   preview (dry run): print what would be done, change nothing
+  -q   quiet: report problems only
+
+Result:
+  DIR/$SORTED_DIR/<ext>_<category>/   files with a registered extension
+  DIR/$UNKNOWN_DIR/                   files with no or an unregistered extension
+  DIR/$INBOX_DIR/                     optional drop folder: when it exists, its
+                                    files are sorted as well
+
+  Files in $UNKNOWN_DIR are picked up again automatically once their
+  extension has been registered with -a.
+
+Categories:
+  Folder names are always "<extension>_<category>", lower case, with "_" as
+  the only separator. "$PROG -a .blend 3d" and "$PROG -a .blend blend_3d"
+  both give "blend_3d". Naming an existing folder (e.g. "jpg_images" for
+  .jpeg) shares that folder.
+
+Safety:
+  - only regular files directly inside DIR and DIR/$INBOX_DIR are moved;
+    sub-directories, hidden files and symbolic links are left alone
+  - nothing is overwritten or deleted: clashes become name_1.ext, name_2.ext
+  - system directories, home directories themselves, hidden directories and
+    version-controlled projects are refused
+  - partial downloads (.part, .crdownload, ...) are skipped
+  - every run can be reverted with "$PROG -u" (repeat it to go further back)
+
+Examples:
+  $PROG -p -d ~/Downloads       preview
+  $PROG -d ~/Downloads          sort
+  $PROG -u                      put everything back
+  $PROG -a .blend blend_3d      register .blend
+  $PROG -s .mp4                 where do .mp4 files go?
+
+Files:
+  $CONF_FILE
+  $JOURNAL_DIR/
+EOF
+}
+
+# ----------------------------------------------------------------------------
+# Paths, cleanup, lock
+# ----------------------------------------------------------------------------
+
+init_paths() {
+    case ${HOME-} in
+        /*) ;;
+        *) die "HOME is not set to an absolute path" ;;
+    esac
+    ip_conf=${XDG_CONFIG_HOME-}
+    case $ip_conf in /*) ;; *) ip_conf=$HOME/.config ;; esac
+    ip_state=${XDG_STATE_HOME-}
+    case $ip_state in /*) ;; *) ip_state=$HOME/.local/state ;; esac
+
+    CONF_DIR=$ip_conf/$PROG
+    CONF_FILE=$CONF_DIR/extensions.conf
+    STATE_DIR=$ip_state/$PROG
+    JOURNAL_DIR=$STATE_DIR/journal
+    LOCK_DIR=$STATE_DIR/lock
+
+    HOME_PHYS=$(cd -P -- "$HOME" 2>/dev/null && pwd -P) || HOME_PHYS=$HOME
+
+    case $0 in
+        */*) ip_dir=${0%/*} ;;
+        *) ip_dir=. ;;
+    esac
+    SELF=$(cd -P -- "$ip_dir" 2>/dev/null && pwd -P) || SELF=
+    SELF=$SELF/${0##*/}
+}
+
+# shellcheck disable=SC2329  # invoked through the EXIT trap
+cleanup() {
+    [ -z "$TMP_FILE" ] || rm -f -- "$TMP_FILE"
+    if [ "$LOCK_HELD" = 1 ]; then
+        rm -f -- "$LOCK_DIR/pid"
+        rmdir -- "$LOCK_DIR" 2>/dev/null
+        LOCK_HELD=0
+    fi
+}
+
+make_private_dir() {
+    # shellcheck disable=SC2174  # 0700 is wanted for the last level only
+    [ -d "$1" ] || mkdir -p -m 700 -- "$1" || die "cannot create directory: $1"
+}
+
+lock_read_pid() {
+    LOCK_PID=
+    if [ -r "$LOCK_DIR/pid" ]; then
+        IFS= read -r LOCK_PID < "$LOCK_DIR/pid" || :
+    fi
+    case $LOCK_PID in
+        '' | *[!0-9]*) LOCK_PID= ;;
+    esac
+}
+
+# One autosort at a time per user. A lock left behind by a dead process is
+# detected through its pid and replaced.
+lock_acquire() {
+    make_private_dir "$STATE_DIR"
+    if ! mkdir -- "$LOCK_DIR" 2>/dev/null; then
+        lock_read_pid
+        if [ -z "$LOCK_PID" ]; then
+            sleep 1
+            lock_read_pid
+        fi
+        if [ -n "$LOCK_PID" ] && kill -0 "$LOCK_PID" 2>/dev/null; then
+            die "another $PROG is running (pid $LOCK_PID)"
+        fi
+        rm -f -- "$LOCK_DIR/pid"
+        rmdir -- "$LOCK_DIR" 2>/dev/null
+        mkdir -- "$LOCK_DIR" 2>/dev/null || die "cannot create lock: $LOCK_DIR"
+    fi
+    LOCK_HELD=1
+    printf '%s\n' "$$" > "$LOCK_DIR/pid"
+}
+
+require_not_root() {
+    if [ "$(id -u)" -eq 0 ] && [ "${AUTOSORT_ALLOW_ROOT-}" != 1 ]; then
+        die "refusing to run as root (set AUTOSORT_ALLOW_ROOT=1 to override)"
+    fi
+}
+
+# ----------------------------------------------------------------------------
+# Extension map
+#
+# The map lives in shell variables (AS_MAP_<ext>) so that looking up an
+# extension costs no process. Extensions are validated before they are used
+# as part of a variable name.
+# ----------------------------------------------------------------------------
+
+valid_segment() {
+    case $1 in
+        '' | *[!a-z0-9_+-]* | [!a-z0-9]*) return 1 ;;
+    esac
+    [ "${#1}" -le 24 ]
+}
+
+# valid_ext EXT - one to three dot-separated segments, e.g. "gz", "tar.gz"
+valid_ext() {
+    ve_rest=$1
+    ve_n=0
+    while :; do
+        case $ve_rest in
+            *.*)
+                valid_segment "${ve_rest%%.*}" || return 1
+                ve_rest=${ve_rest#*.}
+                ;;
+            *)
+                valid_segment "$ve_rest" || return 1
+                return 0
+                ;;
+        esac
+        ve_n=$((ve_n + 1))
+        [ "$ve_n" -lt 3 ] || return 1
+    done
+}
+
+valid_dirname() {
+    case $1 in
+        '' | *[!a-z0-9_]* | _* | *_ | *__*) return 1 ;;
+    esac
+    [ "${#1}" -le 64 ]
+}
+
+# as_encode EXT -> AS_ENC: EXT as a shell identifier fragment
+# ("." "+" "-" become "D" "P" "M"; extensions never contain capitals).
+as_encode() {
+    AS_ENC=$1
+    while :; do
+        case $AS_ENC in
+            *.*) AS_ENC=${AS_ENC%%.*}D${AS_ENC#*.} ;;
+            *+*) AS_ENC=${AS_ENC%%+*}P${AS_ENC#*+} ;;
+            *-*) AS_ENC=${AS_ENC%%-*}M${AS_ENC#*-} ;;
+            *) break ;;
+        esac
+    done
+}
+
+# ext_prefix EXT -> EXT_PREFIX: EXT as the start of a folder name
+# ("tar.gz" -> "tar_gz").
+ext_prefix() {
+    EXT_PREFIX=$1
+    while :; do
+        case $EXT_PREFIX in
+            *[!a-z0-9_]*)
+                EXT_PREFIX=${EXT_PREFIX%%[!a-z0-9_]*}_${EXT_PREFIX#*[!a-z0-9_]}
+                ;;
+            *) break ;;
+        esac
+    done
+}
+
+map_set() { # EXT DIRNAME ORIGIN
+    as_encode "$1"
+    eval "ms_seen=\${AS_SRC_$AS_ENC-}"
+    [ -n "$ms_seen" ] || AS_EXTS="$AS_EXTS $1"
+    eval "AS_MAP_$AS_ENC=\$2; AS_SRC_$AS_ENC=\$3"
+    if [ "$3" = built-in ]; then
+        eval "AS_BI_$AS_ENC=\$2"
+    fi
+}
+
+# map_get EXT -> MAP_DIR MAP_SRC MAP_BI; fails when EXT is not registered
+map_get() {
+    as_encode "$1"
+    eval "MAP_DIR=\${AS_MAP_$AS_ENC-}; MAP_SRC=\${AS_SRC_$AS_ENC-}; MAP_BI=\${AS_BI_$AS_ENC-}"
+    [ "$MAP_DIR" != - ] || MAP_DIR=
+    [ -n "$MAP_DIR" ]
+}
+
+dirname_in_use() {
+    for du_ext in $AS_EXTS; do
+        if map_get "$du_ext" && [ "$MAP_DIR" = "$1" ]; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+# Built-in table: "<category> <extension>..." gives "<extension>_<category>";
+# "alias" lines hold "<extension>=<folder>" pairs that share a folder.
+load_builtin() {
+    while read -r lb_cat lb_exts; do
+        case $lb_cat in
+            '' | '#'*) continue ;;
+        esac
+        for lb_x in $lb_exts; do
+            case $lb_x in
+                *=*) map_set "${lb_x%%=*}" "${lb_x#*=}" built-in ;;
+                *)
+                    ext_prefix "$lb_x"
+                    map_set "$lb_x" "${EXT_PREFIX}_$lb_cat" built-in
+                    ;;
+            esac
+        done
+    done <<'EOF'
+images jpg png gif bmp webp tif ico icns cur heic heif avif jxl jp2 tga pcx ppm pgm pbm pnm xpm xbm dds exr hdr psd xcf kra ora raw cr2 cr3 nef arw dng orf rw2 raf pef srw
+vectors svg svgz eps ai cdr wmf emf
+audio mp3 wav flac ogg oga opus m4a m4b aac wma aiff aif ape wv mka amr ac3 dts mpc au ra weba caf
+music mid kar mod xm s3m it mscz mscx musicxml mxl gp gp3 gp4 gp5 ly abc sf2 sfz
+playlists m3u m3u8 pls xspf wpl
+lyrics lrc
+videos mp4 mkv avi mov wmv flv webm m4v mpg 3gp 3g2 ogv ogm m2ts mts vob rm rmvb asf divx f4v mxf
+subtitles srt sub ass ssa vtt idx smi
+documents pdf txt doc docx docm dotx odt ott rtf md rst adoc org tex bib ps xps oxps pages wpd wps abw chm log nfo
+spreadsheets xls xlsx xlsm xlsb xlt xltx ods ots csv tsv numbers gnumeric
+presentations ppt pptx pptm pps ppsx pot potx odp otp
+ebooks epub mobi azw azw3 kfx fb2 lit prc pdb djvu djv lrf
+comics cbr cbz cb7 cbt cba
+archives zip rar 7z tar gz bz2 xz zst lz lzma lz4 lzo tgz tbz tbz2 txz tzst z cab arj ace lzh lha cpio ar zipx sit sitx br
+archives tar.gz tar.bz2 tar.xz tar.zst tar.lz tar.lzma tar.lz4 tar.lzo tar.z tar.br
+packages deb udeb rpm snap flatpak flatpakref flatpakrepo xbps eopkg tcz apk xapk apks aab ipa pkg pkg.tar.zst pkg.tar.xz pkg.tar.gz
+programs exe msi msix appimage run
+scripts sh bash zsh fish csh ksh bat cmd ps1 awk sed vbs ahk
+code c h cc cpp cxx hpp hxx cs java kt kts scala groovy go rs py pyw rb php pl pm lua tcl r jl swift m mm dart hs erl ex exs clj cljs lisp el scm ml fs vb pas d nim zig asm s f90 js mjs cjs jsx ts tsx vue svelte coffee patch diff cmake mk gradle proto thrift graphql gql tf hcl
+web html xhtml mhtml mht css scss sass less webmanifest har
+data json jsonl ndjson json5 xml xsd xsl xslt dtd yaml toml parquet avro orc feather arrow hdf5 h5 hdf npy npz pkl pickle mat sav dta rds rdata sas7bdat dat nc
+config ini conf cfg cnf env properties plist reg service rc
+databases db sqlite sqlite3 db3 mdb accdb dbf sql dump odb fdb duckdb
+notebooks ipynb rmd qmd
+fonts ttf otf ttc woff woff2 eot pfb pfm afm fon bdf pcf psf
+downloads torrent metalink meta4 nzb magnet
+3d blend obj stl fbx 3ds dae gltf glb ply 3mf x3d wrl usd usdz max c4d ma mb skp gcode
+cad dwg dxf step stp iges igs scad f3d fcstd
+disks iso img nrg mdf mds cue ccd vhd vhdx vmdk vdi qcow qcow2 ova ovf dmg toast
+certificates crt cer der pem p12 pfx p7b p7c csr crl
+keys key gpg pgp asc pub ppk kdbx kdb keystore jks
+signatures sig sign minisig
+checksums md5 sha1 sha256 sha512 sfv md5sum sha1sum sha256sum sha512sum
+vpn ovpn
+emails eml msg mbox emlx pst ost
+contacts vcf vcard
+calendars ics ical
+maps kml kmz gpx geojson shp osm mbtiles tcx fit
+roms nes sfc smc gb gbc gba n64 z64 v64 nds gen smd sms gg pce a26 a78 nsp xci cia
+backups bak old orig backup bkp
+links url webloc lnk desktop
+binaries bin o a so ko dll sys elf out class pyc pyo wasm dylib lib
+java jar war ear
+firmware hex uf2 rom fw dfu
+models onnx pt pth safetensors gguf ggml ckpt tflite pb mlmodel
+design fig sketch xd indd afdesign afphoto
+diagrams drawio dia vsd vsdx puml plantuml mmd graphml gv dot
+alias jpeg=jpg_images jpe=jpg_images tiff=tif_images htm=html_web midi=mid_music mpeg=mpg_videos yml=yaml_data markdown=md_documents
+EOF
+}
+
+# User file: "<extension> <folder>" per line; a folder of "-" disables a
+# built-in extension. Invalid lines are reported and ignored.
+load_user() {
+    [ -e "$CONF_FILE" ] || return 0
+    [ -f "$CONF_FILE" ] && [ -r "$CONF_FILE" ] || die "cannot read $CONF_FILE"
+    lu_n=0
+    while IFS= read -r lu_line || [ -n "$lu_line" ]; do
+        lu_n=$((lu_n + 1))
+        set -f
+        # shellcheck disable=SC2086
+        set -- $lu_line
+        set +f
+        case ${1-} in
+            '' | '#'*) continue ;;
+        esac
+        lu_ext=${1#.}
+        if [ "$#" -ne 2 ] || ! valid_ext "$lu_ext"; then
+            warn "$CONF_FILE:$lu_n: line ignored (expected: <extension> <folder>)"
+            continue
+        fi
+        if [ "$2" != - ] && ! valid_dirname "$2"; then
+            warn "$CONF_FILE:$lu_n: line ignored (invalid folder name)"
+            continue
+        fi
+        map_set "$lu_ext" "$2" user
+    done < "$CONF_FILE"
+}
+
+load_map() {
+    load_builtin
+    load_user
+}
+
+# conf_update EXT [VALUE] - drop the user entry of EXT and, when VALUE is
+# given, add "EXT VALUE". The file is rebuilt aside and swapped in.
+conf_update() {
+    cu_ext=$1
+    cu_val=${2-}
+    make_private_dir "$CONF_DIR"
+    TMP_FILE=$CONF_FILE.tmp.$$
+    {
+        if [ -f "$CONF_FILE" ]; then
+            while IFS= read -r cu_line || [ -n "$cu_line" ]; do
+                set -f
+                # shellcheck disable=SC2086
+                set -- $cu_line
+                set +f
+                cu_key=${1-}
+                [ "${cu_key#.}" != "$cu_ext" ] || continue
+                printf '%s\n' "$cu_line"
+            done < "$CONF_FILE"
+        else
+            printf '%s\n' \
+                "# $PROG - user extension map" \
+                "# One entry per line:  <extension> <folder>" \
+                "# A folder of \"-\" disables a built-in extension." \
+                "# Maintained by \"$PROG -a | -e | -r\"; hand edits are fine."
+        fi
+        [ -z "$cu_val" ] || printf '%s %s\n' "$cu_ext" "$cu_val"
+    } > "$TMP_FILE" || die "cannot write $TMP_FILE"
+
+    if [ -L "$CONF_FILE" ]; then
+        # keep a symlinked (dotfiles-managed) configuration a symlink
+        cat -- "$TMP_FILE" > "$CONF_FILE" || die "cannot write $CONF_FILE"
+        rm -f -- "$TMP_FILE"
+    else
+        mv -f -- "$TMP_FILE" "$CONF_FILE" || die "cannot write $CONF_FILE"
+    fi
+    TMP_FILE=
+}
+
+to_lower() {
+    # ASCII only, on purpose: extensions are matched in the C locale
+    # shellcheck disable=SC2018,SC2019
+    case $1 in
+        *[A-Z]*) LOWER=$(printf '%s\n' "$1" | tr 'A-Z' 'a-z') ;;
+        *) LOWER=$1 ;;
+    esac
+}
+
+# normalize_ext ARG -> EXT (".Blend" -> "blend")
+normalize_ext() {
+    to_lower "${1#.}"
+    EXT=$LOWER
+    valid_ext "$EXT" || usage_die "invalid extension: '$1'"
+}
+
+# resolve_dirname EXT CATEGORY -> DIRNAME
+resolve_dirname() {
+    to_lower "$2"
+    if ! valid_dirname "$LOWER"; then
+        usage_die "invalid category '$2': use lower-case letters, digits and single underscores only"
+    fi
+    ext_prefix "$1"
+    case $LOWER in
+        "$EXT_PREFIX")
+            usage_die "category missing after the extension (example: ${EXT_PREFIX}_files)"
+            ;;
+        "$EXT_PREFIX"_*) DIRNAME=$LOWER ;;
+        *)
+            if dirname_in_use "$LOWER"; then
+                DIRNAME=$LOWER
+            else
+                DIRNAME=${EXT_PREFIX}_$LOWER
+            fi
+            ;;
+    esac
+    valid_dirname "$DIRNAME" || usage_die "folder name too long: $DIRNAME"
+}
+
+# store EXT DIRNAME - write the smallest user entry that yields DIRNAME
+store() {
+    map_get "$1" || :
+    if [ "$MAP_BI" = "$2" ]; then
+        conf_update "$1"
+    else
+        conf_update "$1" "$2"
+    fi
+}
+
+do_add() {
+    normalize_ext "$ARG_EXT"
+    load_map
+    resolve_dirname "$EXT" "$1"
+    if map_get "$EXT"; then
+        if [ "$MAP_DIR" = "$DIRNAME" ]; then
+            say ".$EXT is already registered: $MAP_DIR"
+            return 0
+        fi
+        die ".$EXT is already registered as $MAP_DIR (use -e to change it)"
+    fi
+    lock_acquire
+    store "$EXT" "$DIRNAME"
+    say "registered: .$EXT -> $DIRNAME"
+}
+
+do_edit() {
+    normalize_ext "$ARG_EXT"
+    load_map
+    map_get "$EXT" || die ".$EXT is not registered (use -a to register it)"
+    de_old=$MAP_DIR
+    resolve_dirname "$EXT" "$1"
+    if [ "$de_old" = "$DIRNAME" ]; then
+        say ".$EXT is unchanged: $DIRNAME"
+        return 0
+    fi
+    lock_acquire
+    store "$EXT" "$DIRNAME"
+    say "changed: .$EXT -> $DIRNAME (was $de_old)"
+    say "note: folders that already exist are not renamed"
+}
+
+do_remove() {
+    normalize_ext "$ARG_EXT"
+    load_map
+    map_get "$EXT" || die ".$EXT is not registered"
+    dr_old=$MAP_DIR
+    lock_acquire
+    if [ -n "$MAP_BI" ]; then
+        conf_update "$EXT" -
+    else
+        conf_update "$EXT"
+    fi
+    say "removed: .$EXT (was $dr_old); such files now go to $UNKNOWN_DIR"
+}
+
+do_list() {
+    load_map
+    printf '%-18s %-30s %s\n' EXTENSION FOLDER SOURCE
+    for dl_ext in $AS_EXTS; do
+        map_get "$dl_ext" || continue
+        printf '%-18s %-30s %s\n' ".$dl_ext" "$MAP_DIR" "$MAP_SRC"
+    done | sort
+}
+
+do_show() {
+    normalize_ext "$ARG_EXT"
+    load_map
+    if map_get "$EXT"; then
+        printf '.%s -> %s/%s (%s)\n' "$EXT" "$SORTED_DIR" "$MAP_DIR" "$MAP_SRC"
+        return 0
+    fi
+    printf '.%s is not registered (such files go to %s)\n' "$EXT" "$UNKNOWN_DIR"
+    return 1
+}
+
+# ----------------------------------------------------------------------------
+# Target directory checks
+# ----------------------------------------------------------------------------
+
+# resolve_target ARG -> ROOT (physical, absolute path)
+resolve_target() {
+    case $1 in
+        '') usage_die "empty directory name" ;;
+        *[[:cntrl:]]*) die "directory name contains control characters" ;;
+        /*) rt_path=$1 ;;
+        *) rt_path=./$1 ;;
+    esac
+    [ -e "$rt_path" ] || die "no such directory: $1"
+    [ -d "$rt_path" ] || die "not a directory: $1"
+    ROOT=$(cd -P -- "$rt_path" 2>/dev/null && pwd -P) || die "cannot enter directory: $1"
+    case $ROOT in
+        /*) ;;
+        *) die "cannot resolve directory: $1" ;;
+    esac
+    case $ROOT in
+        *[[:cntrl:]]*) die "directory name contains control characters" ;;
+    esac
+}
+
+# protected_reason - succeeds, with REASON set, when ROOT must not be sorted
+protected_reason() {
+    case $ROOT in
+        /)
+            REASON="it is the root of the file system"
+            return 0
+            ;;
+        */.*)
+            REASON="it is, or is inside, a hidden directory"
+            return 0
+            ;;
+    esac
+    if [ "$ROOT" = "$HOME_PHYS" ]; then
+        REASON="it is your home directory (choose a sub-directory such as ~/Downloads)"
+        return 0
+    fi
+    case $ROOT in
+        # user data that happens to live below a system path
+        /var/home/?*/?* | /var/tmp/?* | /var/mnt/?* | /run/media/?*/?*) ;;
+        /bin | /bin/* | /boot | /boot/* | /dev | /dev/* | /efi | /efi/* | \
+        /etc | /etc/* | /gnu | /gnu/* | /lib | /lib/* | /lib32 | /lib32/* | \
+        /lib64 | /lib64/* | /libx32 | /libx32/* | /lost+found | /lost+found/* | \
+        /nix | /nix/* | /opt | /opt/* | /ostree | /ostree/* | /proc | /proc/* | \
+        /run | /run/* | /sbin | /sbin/* | /snap | /snap/* | /sys | /sys/* | \
+        /sysroot | /sysroot/* | /usr | /usr/* | /var | /var/*)
+            REASON="it is a system directory"
+            return 0
+            ;;
+    esac
+    case $ROOT in
+        /home | /root | /mnt | /media | /srv | /tmp)
+            REASON="it is a shared top-level directory (choose a sub-directory)"
+            return 0
+            ;;
+        /home/*/*) ;;
+        /home/*)
+            REASON="it is a home directory (choose a sub-directory)"
+            return 0
+            ;;
+    esac
+    case $ROOT/ in
+        */"$SORTED_DIR"/* | */"$INBOX_DIR"/* | */"$UNKNOWN_DIR"/*)
+            REASON="it is managed by $PROG (run $PROG on its parent directory)"
+            return 0
+            ;;
+    esac
+    for pr_mark in .git .hg .svn; do
+        if [ -e "$ROOT/$pr_mark" ]; then
+            REASON="it looks like a version-controlled project ($pr_mark found)"
+            return 0
+        fi
+    done
+    return 1
+}
+
+# A managed folder must be a real directory (or not exist yet).
+require_real_dir_or_absent() {
+    if [ -L "$1" ]; then
+        die "${1##*/} is a symbolic link; refusing to use it: $1"
+    fi
+    if [ -e "$1" ] && [ ! -d "$1" ]; then
+        die "${1##*/} exists but is not a directory: $1"
+    fi
+}
+
+# ----------------------------------------------------------------------------
+# Classification
+# ----------------------------------------------------------------------------
+
+# classify NAME
+#   C_EXT     extension used for the decision ("" = none usable)
+#   C_DIR     destination folder ("" = not registered)
+#   C_STEM, C_SUFFIX   NAME split where a clash counter can be inserted
+#   C_LNAME   NAME in lower case
+# The longest registered extension wins: "a.tar.gz" is "tar.gz", not "gz".
+classify() {
+    C_EXT=
+    C_DIR=
+    C_STEM=$1
+    C_SUFFIX=
+    to_lower "$1"
+    C_LNAME=$LOWER
+
+    case $C_LNAME in
+        *.*) ;;
+        *) return 0 ;;
+    esac
+    cl_e1=${C_LNAME##*.}
+    cl_r1=${C_LNAME%.*}
+    [ -n "$cl_r1" ] || return 0
+    valid_segment "$cl_e1" || return 0
+    C_EXT=$cl_e1
+    C_STEM=${1%.*}
+
+    case $cl_r1 in
+        *.*)
+            cl_e2=${cl_r1##*.}
+            cl_r2=${cl_r1%.*}
+            if [ -n "$cl_r2" ] && valid_segment "$cl_e2"; then
+                case $cl_r2 in
+                    *.*)
+                        cl_e3=${cl_r2##*.}
+                        cl_r3=${cl_r2%.*}
+                        if [ -n "$cl_r3" ] && valid_segment "$cl_e3" &&
+                            map_get "$cl_e3.$cl_e2.$cl_e1"; then
+                            C_EXT=$cl_e3.$cl_e2.$cl_e1
+                            C_DIR=$MAP_DIR
+                            C_STEM=${1%.*.*.*}
+                            C_SUFFIX=${1#"$C_STEM"}
+                            return 0
+                        fi
+                        ;;
+                esac
+                if map_get "$cl_e2.$cl_e1"; then
+                    C_EXT=$cl_e2.$cl_e1
+                    C_DIR=$MAP_DIR
+                    C_STEM=${1%.*.*}
+                    C_SUFFIX=${1#"$C_STEM"}
+                    return 0
+                fi
+            fi
+            ;;
+    esac
+
+    C_SUFFIX=${1#"$C_STEM"}
+    if map_get "$cl_e1"; then
+        C_DIR=$MAP_DIR
+    fi
+    return 0
+}
+
+# in_progress PATH - partial downloads and temporary files (uses C_LNAME)
+in_progress() {
+    case $C_LNAME in
+        *.part | *.partial | *.crdownload | *.download | *.opdownload | \
+        *.fdmdownload | *.aria2 | *.filepart | *.dtapart | *.tmp | *.temp | \
+        *.swp | *.'!qb' | *.'!ut' | *.'bc!')
+            return 0
+            ;;
+    esac
+    for ip_s in part crdownload aria2 partial filepart '!qB'; do
+        if [ -e "$1.$ip_s" ]; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+# ----------------------------------------------------------------------------
+# Moving files
+# ----------------------------------------------------------------------------
+
+# ensure_dir PATH - create one directory level; refuse anything that is not
+# a real directory. Sets ENSURE_ERR on failure.
+ensure_dir() {
+    if [ -L "$1" ]; then
+        ENSURE_ERR="${1#"$ROOT"/} is a symbolic link"
+        return 1
+    fi
+    [ ! -d "$1" ] || return 0
+    if [ -e "$1" ]; then
+        ENSURE_ERR="${1#"$ROOT"/} exists but is not a directory"
+        return 1
+    fi
+    [ "$DRY_RUN" = 0 ] || return 0
+    if ! mkdir -- "$1" 2>/dev/null; then
+        ENSURE_ERR="cannot create ${1#"$ROOT"/}"
+        return 1
+    fi
+    printf 'K %s\n' "$1" >&3
+    JOURNAL_ENTRIES=$((JOURNAL_ENTRIES + 1))
+}
+
+# reserve_exact PATH - atomically create PATH as an empty file; fails when
+# anything already has that name (noclobber = O_CREAT|O_EXCL).
+# It runs in the shell itself, not in a child process: a Ctrl-C reaches every
+# process of the terminal, and a child killed right after creating the file
+# would leave a stray placeholder behind. ("true" is a regular built-in, so
+# a failed redirection only makes it fail; it does not end the script.)
+reserve_exact() {
+    set -C
+    if { true > "$1"; } 2>/dev/null; then
+        set +C
+        return 0
+    fi
+    set +C
+    return 1
+}
+
+# reserve_target DIR STEM SUFFIX -> TARGET
+# Find a free name in DIR (STEM+SUFFIX, STEM_1+SUFFIX, ...) and reserve it.
+# In a dry run the name is only computed.
+reserve_target() {
+    rt_n=0
+    TARGET=$1/$2$3
+    while :; do
+        if [ ! -e "$TARGET" ] && [ ! -L "$TARGET" ]; then
+            if [ "$DRY_RUN" = 1 ]; then
+                # remember the names promised so far, so that the preview
+                # shows the same clash suffixes as the real run
+                case $DRY_PLANNED in
+                    *"$NL$TARGET$NL"*) ;;
+                    *)
+                        DRY_PLANNED=$DRY_PLANNED$TARGET$NL
+                        return 0
+                        ;;
+                esac
+            elif reserve_exact "$TARGET"; then
+                return 0
+            elif [ ! -e "$TARGET" ] && [ ! -L "$TARGET" ]; then
+                # not a lost race (permissions, read-only file system,
+                # name too long, ...): give up on this file
+                return 1
+            fi
+        fi
+        rt_n=$((rt_n + 1))
+        [ "$rt_n" -le 9999 ] || return 1
+        TARGET=$1/${2}_${rt_n}${3}
+    done
+}
+
+# drop_placeholder - remove a reserved name whose move did not happen.
+# The placeholder is only removed while the source still exists, i.e. while
+# it is certain that the empty file is ours and not the moved file.
+drop_placeholder() {
+    if [ -n "$PENDING" ] &&
+        { [ -e "$PENDING_SRC" ] || [ -L "$PENDING_SRC" ]; } &&
+        [ -f "$PENDING" ] && [ ! -L "$PENDING" ] && [ ! -s "$PENDING" ]; then
+        rm -f -- "$PENDING"
+    fi
+    PENDING=
+    PENDING_SRC=
+}
+
+# commit_move SRC TARGET - TARGET is an empty placeholder created by us
+commit_move() {
+    PENDING=$2
+    PENDING_SRC=$1
+    if MOVE_ERR=$(mv -f -- "$1" "$2" 2>&1); then
+        PENDING=
+        PENDING_SRC=
+        return 0
+    fi
+    if [ ! -e "$1" ] && [ ! -L "$1" ] && [ -f "$2" ]; then
+        # mv was interrupted after it had renamed the file: the move is done
+        PENDING=
+        PENDING_SRC=
+        return 0
+    fi
+    drop_placeholder
+    [ -n "$MOVE_ERR" ] || MOVE_ERR="mv failed"
+    return 1
+}
+
+skip() { # NAME REASON
+    N_SKIPPED=$((N_SKIPPED + 1))
+    line skipped "$1 ($2)"
+}
+
+fail() { # NAME REASON
+    N_FAILED=$((N_FAILED + 1))
+    printf '  %-9s %s (%s)\n' FAILED "$1" "$2" >&2
+}
+
+note_unregistered() { # EXT ("" = no extension)
+    if [ -z "$1" ]; then
+        N_NOEXT=$((N_NOEXT + 1))
+        return 0
+    fi
+    as_encode "$1"
+    nu_c=0
+    eval "nu_c=\${AS_UNK_$AS_ENC-0}"
+    [ "$nu_c" -ne 0 ] || UNK_EXTS="$UNK_EXTS $1"
+    eval "AS_UNK_$AS_ENC=$((nu_c + 1))"
+}
+
+# sort_file PATH MODE - MODE "all": sort or send to 99_unknown;
+#                       MODE "known": only move files that are now registered
+sort_file() {
+    sf_src=$1
+    sf_name=${1##*/}
+    sf_rel=${1#"$ROOT"/}
+
+    case $sf_name in
+        *[[:cntrl:]]*)
+            if [ "$2" = all ]; then
+                skip "$(printf '%s' "$sf_rel" | tr -c '[:print:]' '?')" \
+                    "control characters in the name"
+            fi
+            return 0
+            ;;
+    esac
+    if [ "$sf_src" = "$SELF" ]; then
+        skip "$sf_rel" "this is $PROG itself"
+        return 0
+    fi
+
+    classify "$sf_name"
+    if [ -z "$C_DIR" ] && [ "$2" = known ]; then
+        return 0
+    fi
+    if in_progress "$sf_src"; then
+        skip "$sf_rel" "partial or temporary file"
+        return 0
+    fi
+
+    if [ -n "$C_DIR" ]; then
+        sf_kind=sorted
+        sf_dest=$ROOT/$SORTED_DIR/$C_DIR
+        if ! { ensure_dir "$ROOT/$SORTED_DIR" && ensure_dir "$sf_dest"; }; then
+            fail "$sf_rel" "$ENSURE_ERR"
+            return 0
+        fi
+    else
+        sf_kind=unknown
+        sf_dest=$ROOT/$UNKNOWN_DIR
+        if ! ensure_dir "$sf_dest"; then
+            fail "$sf_rel" "$ENSURE_ERR"
+            return 0
+        fi
+    fi
+
+    if ! reserve_target "$sf_dest" "$C_STEM" "$C_SUFFIX"; then
+        fail "$sf_rel" "cannot create a file in ${sf_dest#"$ROOT"/}"
+        return 0
+    fi
+
+    if [ "$DRY_RUN" = 0 ]; then
+        # write-ahead: the journal knows about the move before it happens
+        printf 'S %s\nD %s\n' "$sf_src" "$TARGET" >&3
+        JOURNAL_ENTRIES=$((JOURNAL_ENTRIES + 1))
+        if ! commit_move "$sf_src" "$TARGET"; then
+            fail "$sf_rel" "$MOVE_ERR"
+            return 0
+        fi
+    fi
+
+    line "$sf_kind" "$sf_rel -> ${TARGET#"$ROOT"/}"
+    if [ "$sf_kind" = sorted ]; then
+        N_SORTED=$((N_SORTED + 1))
+    else
+        N_UNKNOWN=$((N_UNKNOWN + 1))
+        note_unregistered "$C_EXT"
+    fi
+}
+
+# sort_source DIR MODE - handle the regular files directly inside DIR
+sort_source() {
+    for ss_f in "$1"/*; do
+        [ "$INTERRUPTED" = 0 ] || break
+        if [ -L "$ss_f" ]; then
+            [ "$2" != all ] || skip "${ss_f#"$ROOT"/}" "symbolic link"
+            continue
+        fi
+        [ -f "$ss_f" ] || continue
+        sort_file "$ss_f" "$2"
+    done
+}
+
+# ----------------------------------------------------------------------------
+# Journal
+# ----------------------------------------------------------------------------
+
+journal_prune() {
+    for jp_kind in journal undone; do
+        set -- "$JOURNAL_DIR"/*."$jp_kind"
+        [ -f "$1" ] || continue
+        while [ "$#" -gt "$JOURNAL_KEEP" ]; do
+            rm -f -- "$1"
+            shift
+        done
+    done
+}
+
+journal_open() {
+    make_private_dir "$JOURNAL_DIR"
+    jo_stamp=$(date '+%Y%m%d-%H%M%S') || die "cannot read the clock"
+    for jo_f in "$JOURNAL_DIR/$jo_stamp"-*; do
+        if [ -e "$jo_f" ]; then
+            # keep journal names strictly ordered in time
+            sleep 1
+            jo_stamp=$(date '+%Y%m%d-%H%M%S')
+            break
+        fi
+    done
+    JOURNAL=$JOURNAL_DIR/$jo_stamp-$$.journal
+    reserve_exact "$JOURNAL" || die "cannot create journal: $JOURNAL"
+    exec 3>> "$JOURNAL"
+    printf '# %s journal v1\nT %s\n' "$PROG" "$ROOT" >&3
+    JOURNAL_ENTRIES=0
+}
+
+journal_close() {
+    exec 3>&-
+    if [ "$JOURNAL_ENTRIES" -eq 0 ]; then
+        rm -f -- "$JOURNAL"
+    fi
+    journal_prune
+}
+
+# ----------------------------------------------------------------------------
+# Sort
+# ----------------------------------------------------------------------------
+
+do_sort() {
+    resolve_target "$ARG_DIR"
+    if protected_reason; then
+        die "refusing to sort $ROOT: $REASON"
+    fi
+    [ -r "$ROOT" ] && [ -x "$ROOT" ] || die "cannot read directory: $ROOT"
+    require_real_dir_or_absent "$ROOT/$SORTED_DIR"
+    require_real_dir_or_absent "$ROOT/$UNKNOWN_DIR"
+    load_map
+
+    if [ "$DRY_RUN" = 1 ]; then
+        say "Dry run - nothing will be changed in $ROOT"
+    else
+        [ -w "$ROOT" ] || die "directory is not writable: $ROOT"
+        lock_acquire
+        journal_open
+        say "Sorting $ROOT"
+    fi
+
+    sort_source "$ROOT" all
+
+    ds_inbox=$ROOT/$INBOX_DIR
+    if [ -L "$ds_inbox" ]; then
+        warn "$INBOX_DIR is a symbolic link; not sorted"
+    elif [ -d "$ds_inbox" ]; then
+        sort_source "$ds_inbox" all
+    fi
+
+    # files parked earlier whose extension has been registered since
+    if [ -d "$ROOT/$UNKNOWN_DIR" ]; then
+        sort_source "$ROOT/$UNKNOWN_DIR" known
+    fi
+
+    [ "$DRY_RUN" = 1 ] || journal_close
+    [ "$INTERRUPTED" = 0 ] || say "Interrupted; the files moved so far can be restored with '$PROG -u'."
+
+    ds_total=$((N_SORTED + N_UNKNOWN))
+    if [ "$DRY_RUN" = 1 ]; then
+        say "Would move $ds_total file(s): $N_SORTED sorted, $N_UNKNOWN unknown; $N_SKIPPED skipped, $N_FAILED failed."
+    else
+        say "Moved $ds_total file(s): $N_SORTED sorted, $N_UNKNOWN unknown; $N_SKIPPED skipped, $N_FAILED failed."
+    fi
+
+    if [ -n "$UNK_EXTS" ] && [ "$QUIET" = 0 ]; then
+        printf 'Unregistered extensions:'
+        for ds_e in $UNK_EXTS; do
+            as_encode "$ds_e"
+            ds_c=0
+            eval "ds_c=\$AS_UNK_$AS_ENC"
+            printf ' .%s (%s)' "$ds_e" "$ds_c"
+        done
+        printf '\n'
+        ds_first=${UNK_EXTS# }
+        ds_first=${ds_first%% *}
+        say "  Register one with '$PROG -a .$ds_first <category>' and run $PROG again."
+    fi
+    if [ "$DRY_RUN" = 0 ] && [ "$ds_total" -gt 0 ]; then
+        say "Undo with: $PROG -u"
+    fi
+    [ "$N_FAILED" -eq 0 ]
+}
+
+# ----------------------------------------------------------------------------
+# Undo
+# ----------------------------------------------------------------------------
+
+undo_one() { # SRC DST - put DST back at SRC
+    uo_rel=${1#"$U_ROOT"/}
+    uo_reldst=${2#"$U_ROOT"/}
+
+    if [ -L "$2" ] || [ ! -f "$2" ]; then
+        if [ -e "$1" ] || [ -L "$1" ]; then
+            U_INPLACE=$((U_INPLACE + 1))
+        else
+            U_LEFT=$((U_LEFT + 1))
+            line missing "$uo_reldst (no longer there)"
+        fi
+        return 0
+    fi
+    if [ -e "$1" ] || [ -L "$1" ]; then
+        U_LEFT=$((U_LEFT + 1))
+        line conflict "$uo_rel exists again; $uo_reldst left in place"
+        return 0
+    fi
+    if [ ! -d "${1%/*}" ]; then
+        U_LEFT=$((U_LEFT + 1))
+        line conflict "original folder of $uo_rel is gone; $uo_reldst left in place"
+        return 0
+    fi
+    if [ "$DRY_RUN" = 1 ]; then
+        U_RESTORED=$((U_RESTORED + 1))
+        line restore "$uo_reldst -> $uo_rel"
+        return 0
+    fi
+    if reserve_exact "$1" && commit_move "$2" "$1"; then
+        U_RESTORED=$((U_RESTORED + 1))
+        line restored "$uo_reldst -> $uo_rel"
+    else
+        U_LEFT=$((U_LEFT + 1))
+        printf '  %-9s %s (%s)\n' FAILED "$uo_reldst" "${MOVE_ERR:-cannot create $uo_rel}" >&2
+    fi
+    MOVE_ERR=
+}
+
+under_root() { # PATH - PATH is strictly inside U_ROOT, without ".." steps
+    case $1 in
+        */../* | */.. | */./* | */.) return 1 ;;
+        "$U_ROOT"/?*) return 0 ;;
+    esac
+    return 1
+}
+
+do_undo() {
+    du_journal=
+    for du_j in "$JOURNAL_DIR"/*.journal; do
+        [ ! -f "$du_j" ] || du_journal=$du_j
+    done
+    if [ -z "$du_journal" ]; then
+        say "Nothing to undo."
+        return 0
+    fi
+
+    U_ROOT=
+    while IFS= read -r du_line || [ -n "$du_line" ]; do
+        case $du_line in
+            'T '*)
+                U_ROOT=${du_line#??}
+                break
+                ;;
+        esac
+    done < "$du_journal"
+    case $U_ROOT in
+        /?*) ;;
+        *) die "damaged journal (no target directory): $du_journal" ;;
+    esac
+    [ -d "$U_ROOT" ] || die "directory not available: $U_ROOT (journal kept: $du_journal)"
+
+    U_RESTORED=0
+    U_INPLACE=0
+    U_LEFT=0
+    MOVE_ERR=
+    du_dirs=
+    du_src=
+
+    if [ "$DRY_RUN" = 1 ]; then
+        say "Dry run - would undo the last sort of $U_ROOT"
+    else
+        lock_acquire
+        say "Undoing the last sort of $U_ROOT"
+    fi
+
+    while IFS= read -r du_line || [ -n "$du_line" ]; do
+        [ "$INTERRUPTED" = 0 ] || break
+        case $du_line in
+            'S '*) du_src=${du_line#??} ;;
+            'D '*)
+                du_dst=${du_line#??}
+                if [ -n "$du_src" ] && under_root "$du_src" && under_root "$du_dst"; then
+                    undo_one "$du_src" "$du_dst"
+                else
+                    warn "journal entry ignored: $du_dst"
+                fi
+                du_src=
+                ;;
+            'K '*)
+                # newest first, so that folders are removed inside-out
+                du_dirs="${du_line#??}$NL$du_dirs"
+                ;;
+        esac
+    done < "$du_journal"
+
+    if [ "$INTERRUPTED" = 1 ]; then
+        say "Interrupted; run '$PROG -u' again to finish."
+        return 1
+    fi
+
+    if [ "$DRY_RUN" = 0 ]; then
+        # remove the folders that run created, but only if they are empty
+        du_ifs=$IFS
+        IFS=$NL
+        set -f
+        for du_d in $du_dirs; do
+            if under_root "$du_d" && [ -d "$du_d" ] && [ ! -L "$du_d" ]; then
+                rmdir -- "$du_d" 2>/dev/null
+            fi
+        done
+        set +f
+        IFS=$du_ifs
+        mv -f -- "$du_journal" "${du_journal%.journal}.undone" ||
+            warn "cannot archive journal: $du_journal"
+        journal_prune
+        say "Restored $U_RESTORED file(s); $U_INPLACE already in place, $U_LEFT left where they are."
+    else
+        say "Would restore $U_RESTORED file(s); $U_INPLACE already in place, $U_LEFT would stay where they are."
+    fi
+    [ "$U_LEFT" -eq 0 ]
+}
+
+# ----------------------------------------------------------------------------
+# Main
+# ----------------------------------------------------------------------------
+
+set_action() {
+    [ -z "$ACTION" ] || usage_die "options -$ACTION and -$1 cannot be combined"
+    ACTION=$1
+}
+
+main() {
+    init_paths
+
+    case ${1-} in
+        --help)
+            usage
+            exit 0
+            ;;
+        --version)
+            printf '%s %s\n' "$PROG" "$VERSION"
+            exit 0
+            ;;
+    esac
+
+    while getopts ':d:a:e:r:s:lupqhV' opt; do
+        case $opt in
+            d)
+                set_action d
+                ARG_DIR=$OPTARG
+                ;;
+            a | e | r | s)
+                set_action "$opt"
+                ARG_EXT=$OPTARG
+                ;;
+            l | u) set_action "$opt" ;;
+            p) DRY_RUN=1 ;;
+            q) QUIET=1 ;;
+            h)
+                usage
+                exit 0
+                ;;
+            V)
+                printf '%s %s\n' "$PROG" "$VERSION"
+                exit 0
+                ;;
+            :) usage_die "option -$OPTARG requires an argument" ;;
+            *) usage_die "unknown option: -$OPTARG" ;;
+        esac
+    done
+    shift $((OPTIND - 1))
+
+    case $ACTION in
+        '') usage_die "nothing to do: give one of -d, -u, -a, -e, -r, -l, -s" ;;
+        a | e)
+            [ "$#" -eq 1 ] || usage_die "usage: $PROG -$ACTION .EXT CATEGORY"
+            ;;
+        *)
+            [ "$#" -eq 0 ] || usage_die "unexpected argument: $1"
+            ;;
+    esac
+    case $ACTION in
+        d | u) ;;
+        *) [ "$DRY_RUN" = 0 ] || usage_die "-p only applies to -d and -u" ;;
+    esac
+
+    trap cleanup EXIT
+    trap 'INTERRUPTED=1' INT TERM HUP PIPE
+
+    case $ACTION in
+        d)
+            require_not_root
+            do_sort
+            ;;
+        u)
+            require_not_root
+            do_undo
+            ;;
+        a)
+            require_not_root
+            do_add "$1"
+            ;;
+        e)
+            require_not_root
+            do_edit "$1"
+            ;;
+        r)
+            require_not_root
+            do_remove
+            ;;
+        l) do_list ;;
+        s) do_show ;;
+    esac
+    main_rc=$?
+
+    [ "$INTERRUPTED" = 0 ] || exit 130
+    exit "$main_rc"
+}
+
+main "$@"
