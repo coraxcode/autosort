@@ -1,38 +1,37 @@
 #!/bin/sh
 #
 # autosort - sort the files of a directory into folders named after their
-#            extension, safely and reversibly.
+#            extension: safely, predictably and reversibly.
 #
 #   DIR/
-#   |-- 00_sorted/                one "<extension>_<category>" folder per type
+#   |-- 00_sorted/              one "<extension>_<category>" folder per type
 #   |   |-- mp3_audio/
-#   |   |-- pdf_documents/
-#   |   `-- zip_archives/
-#   |-- 01_inbox/                 optional drop folder, sorted too when present
-#   |-- 99_unknown/               files with no / an unregistered extension
-#   `-- Personal/                 your own folders are never touched
+#   |   `-- pdf_documents/
+#   |-- 01_inbox/               optional drop folder, sorted too when present
+#   |-- 99_unknown/             files with no / an unregistered extension
+#   `-- Personal/               your own folders are left alone
 #
-# Safety model
-#   * Only regular files located directly in DIR and DIR/01_inbox are moved
-#     (plus files in DIR/99_unknown whose extension has been registered
-#     since). Sub-directories, hidden files, symbolic links and special
-#     files are never touched.
-#   * Nothing is ever overwritten or deleted. On a name clash the file gets a
-#     numeric suffix (name_1.ext); the destination name is reserved atomically
-#     before the move.
-#   * System directories, home directories themselves, hidden directories,
-#     version-controlled projects and autosort's own folders are refused.
-#   * Partial downloads (.part, .crdownload, ...) are left where they are.
-#   * Every move is written to a journal before it happens, so that
-#     "autosort -u" can put everything back.
-#   * Plain POSIX sh: no bashisms, no "local", no GNU-only options, so it
-#     does not depend on which shell /bin/sh happens to be.
+# Design rules
+#   * Every move is a rename inside DIR. Nothing is copied, overwritten,
+#     deleted or modified; a name clash gives name_1.ext, name_2.ext, ...
+#   * Exclusion rules win over everything else: built-in safety rules, the
+#     global ignore.conf, DIR/.autosortignore and -x on the command line.
+#   * Each run is a transaction. It is logged before and after every move,
+#     can be undone (autosort -u [ID]) and is repaired automatically after a
+#     crash or a power failure.
+#   * Configuration files are read as plain text. This script contains no
+#     "eval" and no "source", and never executes anything it finds.
+#   * POSIX sh only: no bashisms, no "local", no GNU-only options.
 #
-# Files
-#   ${XDG_CONFIG_HOME:-~/.config}/autosort/extensions.conf   your extensions
-#   ${XDG_STATE_HOME:-~/.local/state}/autosort/journal/      undo journals
+# Files (per profile when -P is used)
+#   ~/.config/autosort/autosort.conf      settings
+#   ~/.config/autosort/extensions.conf    your extensions and categories
+#   ~/.config/autosort/ignore.conf        permanent exclusion rules
+#   DIR/.autosortignore                   exclusion rules of one directory
+#   ~/.local/state/autosort/journal/      transaction logs (history, undo)
 
 set -u
+set -f # pathname expansion is switched on only where a directory is listed
 
 LC_ALL=C
 export LC_ALL
@@ -40,46 +39,116 @@ CDPATH=
 NL='
 '
 TAB=$(printf '\t')
+CR=$(printf '\r')
+ESC=$(printf '\033')
 IFS=" $TAB$NL"
+WS=" $TAB$CR"
 
 PROG=autosort
-VERSION=1.0.0
+VERSION=2.0.0
 
 SORTED_DIR=00_sorted
 INBOX_DIR=01_inbox
 UNKNOWN_DIR=99_unknown
-JOURNAL_KEEP=30
+LOCAL_IGNORE=.autosortignore
+MAX_DEPTH=16
+FUTURE_SLACK=120
+PH_PREFIX=autosort-reserved-name
 
+# files that mark a directory as a project: never entered with -R
+PROJECT_MARKS=".git .hg .svn .bzr Makefile makefile CMakeLists.txt configure meson.build package.json node_modules Cargo.toml go.mod pyproject.toml setup.py pom.xml build.gradle composer.json Gemfile"
+
+# partial downloads and temporary files: never moved
+BUILTIN_RULES="*.part *.partial *.crdownload *.download *.opdownload *.fdmdownload *.aria2 *.filepart *.dtapart *.tmp *.temp *.swp *.!qb *.!ut *.bc!"
+
+# settings (autosort.conf)
+CFG_USE_SORTED=yes
+CFG_MIN_AGE=5
+CFG_KEEP=50
+CFG_NOTIFY=no
+CFG_COLOR=auto
+
+# command line
 ACTION=
 ARG_DIR=
+HAVE_DIR=0
 ARG_EXT=
+ARG_CAT=
+ARG_RULE=
+ARG_ID=
+PROFILE=
+CLI_X=
+CLI_F=
 DRY_RUN=0
+RECURSIVE=0
+NOTIFY=0
 QUIET=0
+VERBOSE=0
+WANT_HELP=0
+
+# run state
 INTERRUPTED=0
+ABORTED=0
 LOCK_HELD=0
 TMP_FILE=
+REF_OLD=
+REF_FUT=
+REF_UNDO=
+DUP_A=
+DUP_B=
+DUP_C=
 PENDING=
-PENDING_SRC=
-JOURNAL=
-JOURNAL_ENTRIES=0
-AS_EXTS=
-UNK_EXTS=
+PH_ID=
+MOVE_ERR=
+HAVE_NT=1
+ROOT=
+DEST_BASE=
+ROOT_FS=
+FS_CHECKED=$NL
 DRY_PLANNED=$NL
+TXN_ID=
+TXN_FILE=
+TXN_CHANGES=0
+UNK=$NL
+XN=
+XP=
+XDN=
+XDP=
+IN=
+IP=
+NEED_LREL=0
+N_SCANNED=0
 N_SORTED=0
 N_UNKNOWN=0
 N_NOEXT=0
-N_SKIPPED=0
-N_FAILED=0
+N_EXCLUDED=0
+N_PROTECTED=0
+N_UNSELECTED=0
+N_DIRS_SKIPPED=0
+N_DUPES=0
+N_ERRORS=0
+C_OK=
+C_WARN=
+C_SKIP=
+C_ERR=
+C_BOLD=
+C_OFF=
+
+MAP_0=$NL MAP_A=$NL MAP_B=$NL MAP_C=$NL MAP_D=$NL MAP_E=$NL MAP_F=$NL
+MAP_G=$NL MAP_H=$NL MAP_I=$NL MAP_J=$NL MAP_K=$NL MAP_L=$NL MAP_M=$NL
+MAP_N=$NL MAP_O=$NL MAP_P=$NL MAP_Q=$NL MAP_R=$NL MAP_S=$NL MAP_T=$NL
+MAP_U=$NL MAP_V=$NL MAP_W=$NL MAP_X=$NL MAP_Y=$NL MAP_Z=$NL
 
 # ----------------------------------------------------------------------------
 # Messages
 # ----------------------------------------------------------------------------
 
-say()  { [ "$QUIET" = 1 ] || printf '%s\n' "$*"; }
-line() { [ "$QUIET" = 1 ] || printf '  %-9s %s\n' "$1" "$2"; }
-warn() { printf '%s: warning: %s\n' "$PROG" "$*" >&2; }
-err()  { printf '%s: error: %s\n' "$PROG" "$*" >&2; }
-die()  { err "$@"; exit 1; }
+say()   { [ "$QUIET" = 1 ] || printf '%s\n' "$*"; }
+line()  { [ "$QUIET" = 1 ] || printf '  %s%-9s%s %s\n' "$1" "$2" "$C_OFF" "$3"; }
+vline() { [ "$VERBOSE" = 0 ] || printf '  %s%-9s%s %s\n' "$1" "$2" "$C_OFF" "$3"; }
+warn()  { printf '%s: warning: %s\n' "$PROG" "$*" >&2; }
+err()   { printf '%s: error: %s\n' "$PROG" "$*" >&2; }
+die()   { err "$@"; exit 1; }
 
 usage_die() {
     err "$@"
@@ -87,59 +156,279 @@ usage_die() {
     exit 2
 }
 
+init_colors() {
+    case $CFG_COLOR in
+        never) return 0 ;;
+        auto)
+            [ -t 1 ] && [ -t 2 ] || return 0
+            [ -z "${NO_COLOR-}" ] || return 0
+            case ${TERM-dumb} in
+                dumb | '') return 0 ;;
+            esac
+            ;;
+    esac
+    C_OK="${ESC}[32m"
+    C_WARN="${ESC}[33m"
+    C_SKIP="${ESC}[36m"
+    C_ERR="${ESC}[31m"
+    C_BOLD="${ESC}[1m"
+    C_OFF="${ESC}[0m"
+}
+
+# show NAME -> SHOWN: NAME made safe for the terminal (control characters,
+# which a file name may legally contain, are displayed as "?")
+show() {
+    case $1 in
+        *[[:cntrl:]]*) SHOWN=$(printf '%s' "$1" | tr '\001-\037\177' '[?*]') ;;
+        *) SHOWN=$1 ;;
+    esac
+}
+
 usage() {
     cat <<EOF
 $PROG $VERSION - sort the files of a directory into per-extension folders
 
-Usage:
-  $PROG [-p] [-q] -d DIR     sort the files found in DIR
-  $PROG [-p] -u              undo the most recent sort
-  $PROG -a .EXT CATEGORY     register an extension
-  $PROG -e .EXT CATEGORY     change the category of an extension
-  $PROG -r .EXT              unregister an extension
-  $PROG -l                   list the registered extensions
-  $PROG -s .EXT              show where an extension is sorted
-  $PROG -h | -V              show this help | the version
+SORT
+  $PROG -d DIR                 sort the files found in DIR
+  $PROG -d DIR -p              preview: show what would happen, change nothing
+  $PROG -d DIR -x PATTERN      leave matching files alone (repeatable)
+  $PROG -d DIR -f PATTERN      sort only matching files (repeatable)
+  $PROG -d DIR -R              also take files from sub-directories
 
-Options:
-  -p   preview (dry run): print what would be done, change nothing
-  -q   quiet: report problems only
+UNDO AND HISTORY
+  $PROG -u [ID]                undo the last sort, or the transaction ID
+  $PROG -H [ID]                list the transactions, or show one (-V: files)
 
-Result:
+EXTENSIONS
+  $PROG -a .EXT CATEGORY       register an extension
+  $PROG -e .EXT CATEGORY       change the category of an extension
+  $PROG -r .EXT                unregister an extension
+  $PROG -l                     list the registered extensions
+  $PROG -s .EXT                show where an extension goes
+
+PERMANENT EXCLUSIONS
+  $PROG -i PATTERN             add a rule to ignore.conf
+  $PROG -I PATTERN             remove a rule from ignore.conf
+  $PROG -L [-d DIR]            list every exclusion rule in force
+
+REPORTS
+  $PROG -D -d DIR [-R]         report duplicate files (nothing is changed)
+  $PROG -S [-d DIR]            statistics: history, or the folders of DIR
+  $PROG -c                     show the configuration and where it is stored
+
+OPTIONS
+  -d, --directory DIR    -p, --preview       -x, --exclude PATTERN
+  -f, --include PATTERN  -R, --recursive     -u, --undo [ID]
+  -H, --history [ID]     -a, --add           -e, --edit
+  -r, --remove           -l, --list          -s, --search
+  -i, --ignore-add       -I, --ignore-remove -L, --ignore-list
+  -D, --duplicates       -S, --stats         -c, --config
+  -P, --profile NAME     -n, --notify        -q, --quiet
+  -V, --verbose          -v, --version       -h, --help
+
+PATTERNS (-x, -f, -i, ignore.conf, .autosortignore)
+  manual.pdf      a file name            *.pdf  or  .pdf    an extension
+  backup_*        wildcards * ? [..]     Personal/          a folder
+  01_inbox/*.iso  a path below DIR       # text             a comment
+  Patterns ignore upper/lower case. A matching file is never moved, renamed
+  or overwritten. Exclusions always win over -f and over every category.
+
+RESULT
   DIR/$SORTED_DIR/<ext>_<category>/   files with a registered extension
   DIR/$UNKNOWN_DIR/                   files with no or an unregistered extension
-  DIR/$INBOX_DIR/                     optional drop folder: when it exists, its
-                                    files are sorted as well
+  DIR/$INBOX_DIR/                     optional drop folder, sorted when present
+  Files in $UNKNOWN_DIR are picked up again once their extension is registered.
 
-  Files in $UNKNOWN_DIR are picked up again automatically once their
-  extension has been registered with -a.
+SAFETY
+  Only regular files are moved, always by rename inside DIR; nothing is
+  overwritten, deleted or modified. Hidden files, symbolic links, partial
+  downloads and files still being written are left alone. System, home and
+  hidden directories and version-controlled projects are refused. Every run
+  is logged and can be undone; an interrupted run is repaired automatically.
 
-Categories:
-  Folder names are always "<extension>_<category>", lower case, with "_" as
-  the only separator. "$PROG -a .blend 3d" and "$PROG -a .blend blend_3d"
-  both give "blend_3d". Naming an existing folder (e.g. "jpg_images" for
-  .jpeg) shares that folder.
+EXAMPLES
+  $PROG -p -d ~/Downloads                    preview
+  $PROG -d ~/Downloads -x "*.iso"            everything except ISO images
+  $PROG -d ~/Downloads -f "*.cbr" -f "*.cbz" only comics
+  $PROG -d ~/Downloads -f "*.pdf" -x "important*"
+  $PROG -i "passwords.txt"                   never touch this file again
+  $PROG -H                                   what was done, and when
+  $PROG -u                                   put the last run back
 
-Safety:
-  - only regular files directly inside DIR and DIR/$INBOX_DIR are moved;
-    sub-directories, hidden files and symbolic links are left alone
-  - nothing is overwritten or deleted: clashes become name_1.ext, name_2.ext
-  - system directories, home directories themselves, hidden directories and
-    version-controlled projects are refused
-  - partial downloads (.part, .crdownload, ...) are skipped
-  - every run can be reverted with "$PROG -u" (repeat it to go further back)
-
-Examples:
-  $PROG -p -d ~/Downloads       preview
-  $PROG -d ~/Downloads          sort
-  $PROG -u                      put everything back
-  $PROG -a .blend blend_3d      register .blend
-  $PROG -s .mp4                 where do .mp4 files go?
-
-Files:
+FILES
   $CONF_FILE
+  $EXT_FILE
+  $IGNORE_FILE
   $JOURNAL_DIR/
 EOF
+}
+
+# ----------------------------------------------------------------------------
+# Small helpers
+# ----------------------------------------------------------------------------
+
+# trim STRING -> TRIMMED (blanks and carriage returns removed at both ends)
+trim() {
+    TRIMMED=$1
+    TRIMMED=${TRIMMED#"${TRIMMED%%[!"$WS"]*}"}
+    TRIMMED=${TRIMMED%"${TRIMMED##*[!"$WS"]}"}
+}
+
+# to_lower STRING -> LOWER (ASCII only, on purpose: names are compared in
+# the C locale; other bytes are left untouched)
+to_lower() {
+    # shellcheck disable=SC2018,SC2019
+    case $1 in
+        *[A-Z]*)
+            # the "." keeps trailing line feeds, which $(...) would drop
+            LOWER=$(printf '%s.' "$1" | tr 'A-Z' 'a-z')
+            LOWER=${LOWER%.}
+            ;;
+        *) LOWER=$1 ;;
+    esac
+}
+
+is_number() { # STRING MAX_DIGITS
+    case $1 in
+        '' | *[!0-9]*) return 1 ;;
+    esac
+    [ "${#1}" -le "$2" ]
+}
+
+# decimal STRING -> DECIMAL (leading zeros removed: "08" is eight, not octal)
+decimal() {
+    DECIMAL=$1
+    while :; do
+        case $DECIMAL in
+            0?*) DECIMAL=${DECIMAL#0} ;;
+            *) break ;;
+        esac
+    done
+}
+
+# enc_path PATH -> ENC: one-line form for the transaction log
+# ("\" becomes "\\", a line feed becomes "\n")
+enc_path() {
+    case $1 in
+        *\\* | *"$NL"*) ;;
+        *)
+            ENC=$1
+            return 0
+            ;;
+    esac
+    ep_rest=$1
+    ENC=
+    while :; do
+        case $ep_rest in
+            *\\*)
+                ENC=$ENC${ep_rest%%\\*}\\\\
+                ep_rest=${ep_rest#*\\}
+                ;;
+            *) break ;;
+        esac
+    done
+    ep_rest=$ENC$ep_rest
+    ENC=
+    while :; do
+        case $ep_rest in
+            *"$NL"*)
+                ENC=$ENC${ep_rest%%"$NL"*}\\n
+                ep_rest=${ep_rest#*"$NL"}
+                ;;
+            *) break ;;
+        esac
+    done
+    ENC=$ENC$ep_rest
+}
+
+# dec_path ENC -> DEC: the reverse of enc_path
+dec_path() {
+    case $1 in
+        *\\*) ;;
+        *)
+            DEC=$1
+            return 0
+            ;;
+    esac
+    dp_rest=$1
+    DEC=
+    while :; do
+        case $dp_rest in
+            *\\*)
+                DEC=$DEC${dp_rest%%\\*}
+                dp_rest=${dp_rest#*\\}
+                case $dp_rest in
+                    n*)
+                        DEC=$DEC$NL
+                        dp_rest=${dp_rest#n}
+                        ;;
+                    \\*)
+                        DEC=$DEC\\
+                        dp_rest=${dp_rest#\\}
+                        ;;
+                    *) DEC=$DEC\\ ;;
+                esac
+                ;;
+            *) break ;;
+        esac
+    done
+    DEC=$DEC$dp_rest
+}
+
+# is_newer A B - A was modified after B
+is_newer() {
+    if [ "$HAVE_NT" = 1 ]; then
+        [ "$1" -nt "$2" ]
+    else
+        [ -n "$(find "$1" -prune -newer "$2" 2>/dev/null)" ]
+    fi
+}
+
+# now_epoch -> EPOCH (seconds since 1970, as a string of digits)
+now_epoch() {
+    EPOCH=$(date +%s 2>/dev/null) || EPOCH=
+    is_number "$EPOCH" 12 && return 0
+    EPOCH=$(awk 'BEGIN { srand(); print srand() }' 2>/dev/null) || EPOCH=
+    is_number "$EPOCH" 12
+}
+
+# Prints, for EPOCH and each OFFSET given as arguments, EPOCH+OFFSET as a
+# "touch -t" stamp in UTC. The arithmetic is done by awk because shell
+# integers may be 32 bits wide.
+STAMP_AWK='
+function stamp(t,    d, s, z, era, doe, yoe, y, doy, mp, dd, m) {
+    d = int(t / 86400); s = t - d * 86400
+    z = d + 719468
+    era = int(z / 146097)
+    doe = z - era * 146097
+    yoe = int((doe - int(doe / 1460) + int(doe / 36524) - int(doe / 146096)) / 365)
+    y = yoe + era * 400
+    doy = doe - (365 * yoe + int(yoe / 4) - int(yoe / 100))
+    mp = int((5 * doy + 2) / 153)
+    dd = doy - int((153 * mp + 2) / 5) + 1
+    m = (mp < 10) ? mp + 3 : mp - 9
+    if (m <= 2) y++
+    return sprintf("%04d%02d%02d%02d%02d.%02d", y, m, dd, int(s / 3600), int((s % 3600) / 60), s % 60)
+}
+BEGIN { for (i = 2; i < ARGC; i++) print stamp(ARGV[1] + ARGV[i]) }'
+
+# make_ref FILE EPOCH OFFSET - create FILE with the time EPOCH+OFFSET
+make_ref() {
+    mr_stamp=$(awk "$STAMP_AWK" "$2" "$3" 2>/dev/null) || return 1
+    case $mr_stamp in
+        [0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9].[0-9][0-9]) ;;
+        *) return 1 ;;
+    esac
+    TZ=UTC0 touch -t "$mr_stamp" "$1" 2>/dev/null
+}
+
+# human_size BYTES -> HUMAN
+human_size() {
+    HUMAN=$(awk -v n="$1" 'BEGIN {
+        split("B KB MB GB TB", u, " "); i = 1
+        while (n >= 1024 && i < 5) { n /= 1024; i++ }
+        if (i == 1) printf "%d %s", n, u[i]; else printf "%.1f %s", n, u[i]
+    }') || HUMAN="$1 B"
 }
 
 # ----------------------------------------------------------------------------
@@ -156,8 +445,15 @@ init_paths() {
     ip_state=${XDG_STATE_HOME-}
     case $ip_state in /*) ;; *) ip_state=$HOME/.local/state ;; esac
 
-    CONF_DIR=$ip_conf/$PROG
-    CONF_FILE=$CONF_DIR/extensions.conf
+    CONF_ROOT=$ip_conf/$PROG
+    if [ -n "$PROFILE" ]; then
+        CONF_DIR=$CONF_ROOT/profiles/$PROFILE
+    else
+        CONF_DIR=$CONF_ROOT
+    fi
+    CONF_FILE=$CONF_DIR/autosort.conf
+    EXT_FILE=$CONF_DIR/extensions.conf
+    IGNORE_FILE=$CONF_DIR/ignore.conf
     STATE_DIR=$ip_state/$PROG
     JOURNAL_DIR=$STATE_DIR/journal
     LOCK_DIR=$STATE_DIR/lock
@@ -170,11 +466,18 @@ init_paths() {
     esac
     SELF=$(cd -P -- "$ip_dir" 2>/dev/null && pwd -P) || SELF=
     SELF=$SELF/${0##*/}
+
+    # "test -nt" is in POSIX.1-2024 and in every current shell; older
+    # shells get the same answer from find(1)
+    [ "$0" -nt "$0" ] 2>/dev/null
+    [ "$?" -le 1 ] || HAVE_NT=0
 }
 
 # shellcheck disable=SC2329  # invoked through the EXIT trap
 cleanup() {
-    [ -z "$TMP_FILE" ] || rm -f -- "$TMP_FILE"
+    for cl_f in "$TMP_FILE" "$REF_OLD" "$REF_FUT" "$REF_UNDO" "$DUP_A" "$DUP_B" "$DUP_C"; do
+        [ -z "$cl_f" ] || rm -f -- "$cl_f"
+    done
     if [ "$LOCK_HELD" = 1 ]; then
         rm -f -- "$LOCK_DIR/pid"
         rmdir -- "$LOCK_DIR" 2>/dev/null
@@ -192,13 +495,11 @@ lock_read_pid() {
     if [ -r "$LOCK_DIR/pid" ]; then
         IFS= read -r LOCK_PID < "$LOCK_DIR/pid" || :
     fi
-    case $LOCK_PID in
-        '' | *[!0-9]*) LOCK_PID= ;;
-    esac
+    is_number "$LOCK_PID" 10 || LOCK_PID=
 }
 
-# One autosort at a time per user. A lock left behind by a dead process is
-# detected through its pid and replaced.
+# One writer at a time per user. A lock left behind by a dead process is
+# recognised through its pid and replaced.
 lock_acquire() {
     make_private_dir "$STATE_DIR"
     if ! mkdir -- "$LOCK_DIR" 2>/dev/null; then
@@ -225,11 +526,76 @@ require_not_root() {
 }
 
 # ----------------------------------------------------------------------------
+# Settings (autosort.conf): "name = value" lines, read as text
+# ----------------------------------------------------------------------------
+
+parse_bool() { # VALUE -> BOOL (yes|no)
+    case $1 in
+        yes | true | on | 1) BOOL=yes ;;
+        no | false | off | 0) BOOL=no ;;
+        *) return 1 ;;
+    esac
+}
+
+load_config() {
+    [ -e "$CONF_FILE" ] || return 0
+    [ -f "$CONF_FILE" ] && [ -r "$CONF_FILE" ] || die "cannot read $CONF_FILE"
+    lc_n=0
+    while IFS= read -r lc_line || [ -n "$lc_line" ]; do
+        lc_n=$((lc_n + 1))
+        trim "$lc_line"
+        case $TRIMMED in
+            '' | '#'*) continue ;;
+            *=*) ;;
+            *) die "$CONF_FILE:$lc_n: expected 'name = value'" ;;
+        esac
+        lc_line=$TRIMMED
+        trim "${lc_line%%=*}"
+        lc_key=$TRIMMED
+        trim "${lc_line#*=}"
+        lc_val=$TRIMMED
+        to_lower "$lc_val"
+        lc_val=$LOWER
+        case $lc_key in
+            use_sorted_dir)
+                parse_bool "$lc_val" || die "$CONF_FILE:$lc_n: use_sorted_dir must be yes or no"
+                CFG_USE_SORTED=$BOOL
+                ;;
+            notify)
+                parse_bool "$lc_val" || die "$CONF_FILE:$lc_n: notify must be yes or no"
+                CFG_NOTIFY=$BOOL
+                ;;
+            color)
+                case $lc_val in
+                    auto | always | never) CFG_COLOR=$lc_val ;;
+                    *) die "$CONF_FILE:$lc_n: color must be auto, always or never" ;;
+                esac
+                ;;
+            min_age_seconds)
+                is_number "$lc_val" 5 || die "$CONF_FILE:$lc_n: min_age_seconds must be a number from 0 to 86400"
+                decimal "$lc_val"
+                [ "$DECIMAL" -le 86400 ] || die "$CONF_FILE:$lc_n: min_age_seconds must be a number from 0 to 86400"
+                CFG_MIN_AGE=$DECIMAL
+                ;;
+            history_keep)
+                is_number "$lc_val" 4 || die "$CONF_FILE:$lc_n: history_keep must be a number from 1 to 1000"
+                decimal "$lc_val"
+                { [ "$DECIMAL" -ge 1 ] && [ "$DECIMAL" -le 1000 ]; } ||
+                    die "$CONF_FILE:$lc_n: history_keep must be a number from 1 to 1000"
+                CFG_KEEP=$DECIMAL
+                ;;
+            *) die "$CONF_FILE:$lc_n: unknown setting '$lc_key'" ;;
+        esac
+    done < "$CONF_FILE"
+}
+
+# ----------------------------------------------------------------------------
 # Extension map
 #
-# The map lives in shell variables (AS_MAP_<ext>) so that looking up an
-# extension costs no process. Extensions are validated before they are used
-# as part of a variable name.
+# Entries are "<extension> <folder> <origin>" lines kept in one string per
+# initial letter, so that a lookup scans a few hundred bytes and needs no
+# child process. User entries are put in front of the built-in ones: the
+# first match wins.
 # ----------------------------------------------------------------------------
 
 valid_segment() {
@@ -259,6 +625,8 @@ valid_ext() {
     done
 }
 
+# Folder names: lower-case letters, digits and single underscores. This is
+# also what keeps "/" and ".." out of every destination path.
 valid_dirname() {
     case $1 in
         '' | *[!a-z0-9_]* | _* | *_ | *__*) return 1 ;;
@@ -266,22 +634,7 @@ valid_dirname() {
     [ "${#1}" -le 64 ]
 }
 
-# as_encode EXT -> AS_ENC: EXT as a shell identifier fragment
-# ("." "+" "-" become "D" "P" "M"; extensions never contain capitals).
-as_encode() {
-    AS_ENC=$1
-    while :; do
-        case $AS_ENC in
-            *.*) AS_ENC=${AS_ENC%%.*}D${AS_ENC#*.} ;;
-            *+*) AS_ENC=${AS_ENC%%+*}P${AS_ENC#*+} ;;
-            *-*) AS_ENC=${AS_ENC%%-*}M${AS_ENC#*-} ;;
-            *) break ;;
-        esac
-    done
-}
-
-# ext_prefix EXT -> EXT_PREFIX: EXT as the start of a folder name
-# ("tar.gz" -> "tar_gz").
+# ext_prefix EXT -> EXT_PREFIX ("tar.gz" -> "tar_gz")
 ext_prefix() {
     EXT_PREFIX=$1
     while :; do
@@ -294,30 +647,84 @@ ext_prefix() {
     done
 }
 
-map_set() { # EXT DIRNAME ORIGIN
-    as_encode "$1"
-    eval "ms_seen=\${AS_SRC_$AS_ENC-}"
-    [ -n "$ms_seen" ] || AS_EXTS="$AS_EXTS $1"
-    eval "AS_MAP_$AS_ENC=\$2; AS_SRC_$AS_ENC=\$3"
-    if [ "$3" = built-in ]; then
-        eval "AS_BI_$AS_ENC=\$2"
+bucket_get() { # EXT -> BUCKET
+    case $1 in
+        a*) BUCKET=$MAP_A ;; b*) BUCKET=$MAP_B ;; c*) BUCKET=$MAP_C ;;
+        d*) BUCKET=$MAP_D ;; e*) BUCKET=$MAP_E ;; f*) BUCKET=$MAP_F ;;
+        g*) BUCKET=$MAP_G ;; h*) BUCKET=$MAP_H ;; i*) BUCKET=$MAP_I ;;
+        j*) BUCKET=$MAP_J ;; k*) BUCKET=$MAP_K ;; l*) BUCKET=$MAP_L ;;
+        m*) BUCKET=$MAP_M ;; n*) BUCKET=$MAP_N ;; o*) BUCKET=$MAP_O ;;
+        p*) BUCKET=$MAP_P ;; q*) BUCKET=$MAP_Q ;; r*) BUCKET=$MAP_R ;;
+        s*) BUCKET=$MAP_S ;; t*) BUCKET=$MAP_T ;; u*) BUCKET=$MAP_U ;;
+        v*) BUCKET=$MAP_V ;; w*) BUCKET=$MAP_W ;; x*) BUCKET=$MAP_X ;;
+        y*) BUCKET=$MAP_Y ;; z*) BUCKET=$MAP_Z ;; *) BUCKET=$MAP_0 ;;
+    esac
+}
+
+bucket_set() { # EXT CONTENT
+    case $1 in
+        a*) MAP_A=$2 ;; b*) MAP_B=$2 ;; c*) MAP_C=$2 ;;
+        d*) MAP_D=$2 ;; e*) MAP_E=$2 ;; f*) MAP_F=$2 ;;
+        g*) MAP_G=$2 ;; h*) MAP_H=$2 ;; i*) MAP_I=$2 ;;
+        j*) MAP_J=$2 ;; k*) MAP_K=$2 ;; l*) MAP_L=$2 ;;
+        m*) MAP_M=$2 ;; n*) MAP_N=$2 ;; o*) MAP_O=$2 ;;
+        p*) MAP_P=$2 ;; q*) MAP_Q=$2 ;; r*) MAP_R=$2 ;;
+        s*) MAP_S=$2 ;; t*) MAP_T=$2 ;; u*) MAP_U=$2 ;;
+        v*) MAP_V=$2 ;; w*) MAP_W=$2 ;; x*) MAP_X=$2 ;;
+        y*) MAP_Y=$2 ;; z*) MAP_Z=$2 ;; *) MAP_0=$2 ;;
+    esac
+}
+
+map_add() { # EXT FOLDER ORIGIN (user entries go to the front)
+    bucket_get "$1"
+    if [ "$3" = user ]; then
+        bucket_set "$1" "$NL$1 $2 $3$BUCKET"
+    else
+        bucket_set "$1" "$BUCKET$1 $2 $3$NL"
     fi
 }
 
-# map_get EXT -> MAP_DIR MAP_SRC MAP_BI; fails when EXT is not registered
+map_all() {
+    printf '%s' "$MAP_0$MAP_A$MAP_B$MAP_C$MAP_D$MAP_E$MAP_F$MAP_G$MAP_H$MAP_I$MAP_J$MAP_K$MAP_L$MAP_M$MAP_N$MAP_O$MAP_P$MAP_Q$MAP_R$MAP_S$MAP_T$MAP_U$MAP_V$MAP_W$MAP_X$MAP_Y$MAP_Z"
+}
+
+# map_get EXT -> MAP_DIR (folder), MAP_SRC (origin), MAP_BI (built-in
+# folder, if any); fails when EXT is not registered
 map_get() {
-    as_encode "$1"
-    eval "MAP_DIR=\${AS_MAP_$AS_ENC-}; MAP_SRC=\${AS_SRC_$AS_ENC-}; MAP_BI=\${AS_BI_$AS_ENC-}"
+    MAP_DIR=
+    MAP_SRC=
+    MAP_BI=
+    bucket_get "$1"
+    case $BUCKET in
+        *"$NL$1 "*) ;;
+        *) return 1 ;;
+    esac
+    mg_ifs=$IFS
+    IFS=$NL
+    for mg_e in $BUCKET; do
+        case $mg_e in
+            "$1 "*)
+                mg_v=${mg_e#* }
+                if [ -z "$MAP_SRC" ]; then
+                    MAP_DIR=${mg_v%% *}
+                    MAP_SRC=${mg_v#* }
+                fi
+                case $mg_v in
+                    *' built-in') MAP_BI=${mg_v%% *} ;;
+                esac
+                ;;
+        esac
+    done
+    IFS=$mg_ifs
     [ "$MAP_DIR" != - ] || MAP_DIR=
     [ -n "$MAP_DIR" ]
 }
 
-dirname_in_use() {
-    for du_ext in $AS_EXTS; do
-        if map_get "$du_ext" && [ "$MAP_DIR" = "$1" ]; then
-            return 0
-        fi
-    done
+# dirname_known NAME - NAME is the folder of some registered extension
+dirname_known() {
+    case $MAP_0$MAP_A$MAP_B$MAP_C$MAP_D$MAP_E$MAP_F$MAP_G$MAP_H$MAP_I$MAP_J$MAP_K$MAP_L$MAP_M$MAP_N$MAP_O$MAP_P$MAP_Q$MAP_R$MAP_S$MAP_T$MAP_U$MAP_V$MAP_W$MAP_X$MAP_Y$MAP_Z in
+        *" $1 "*) return 0 ;;
+    esac
     return 1
 }
 
@@ -330,10 +737,10 @@ load_builtin() {
         esac
         for lb_x in $lb_exts; do
             case $lb_x in
-                *=*) map_set "${lb_x%%=*}" "${lb_x#*=}" built-in ;;
+                *=*) map_add "${lb_x%%=*}" "${lb_x#*=}" built-in ;;
                 *)
                     ext_prefix "$lb_x"
-                    map_set "$lb_x" "${EXT_PREFIX}_$lb_cat" built-in
+                    map_add "$lb_x" "${EXT_PREFIX}_$lb_cat" built-in
                     ;;
             esac
         done
@@ -390,31 +797,30 @@ EOF
 }
 
 # User file: "<extension> <folder>" per line; a folder of "-" disables a
-# built-in extension. Invalid lines are reported and ignored.
+# built-in extension. Invalid lines are reported and ignored. Later lines
+# win over earlier ones.
 load_user() {
-    [ -e "$CONF_FILE" ] || return 0
-    [ -f "$CONF_FILE" ] && [ -r "$CONF_FILE" ] || die "cannot read $CONF_FILE"
+    [ -e "$EXT_FILE" ] || return 0
+    [ -f "$EXT_FILE" ] && [ -r "$EXT_FILE" ] || die "cannot read $EXT_FILE"
     lu_n=0
     while IFS= read -r lu_line || [ -n "$lu_line" ]; do
         lu_n=$((lu_n + 1))
-        set -f
         # shellcheck disable=SC2086
         set -- $lu_line
-        set +f
         case ${1-} in
             '' | '#'*) continue ;;
         esac
         lu_ext=${1#.}
         if [ "$#" -ne 2 ] || ! valid_ext "$lu_ext"; then
-            warn "$CONF_FILE:$lu_n: line ignored (expected: <extension> <folder>)"
+            warn "$EXT_FILE:$lu_n: line ignored (expected: <extension> <folder>)"
             continue
         fi
         if [ "$2" != - ] && ! valid_dirname "$2"; then
-            warn "$CONF_FILE:$lu_n: line ignored (invalid folder name)"
+            warn "$EXT_FILE:$lu_n: line ignored (invalid folder name)"
             continue
         fi
-        map_set "$lu_ext" "$2" user
-    done < "$CONF_FILE"
+        map_add "$lu_ext" "$2" user
+    done < "$EXT_FILE"
 }
 
 load_map() {
@@ -422,52 +828,64 @@ load_map() {
     load_user
 }
 
-# conf_update EXT [VALUE] - drop the user entry of EXT and, when VALUE is
-# given, add "EXT VALUE". The file is rebuilt aside and swapped in.
-conf_update() {
-    cu_ext=$1
-    cu_val=${2-}
-    make_private_dir "$CONF_DIR"
-    TMP_FILE=$CONF_FILE.tmp.$$
+# edit_file FILE MODE MATCH ADD HEADER
+# Rebuild FILE aside and swap it in: lines matching MATCH are dropped
+# (MODE "key": first word, without a leading dot; MODE "line": the whole
+# trimmed line), ADD is appended when given, HEADER starts a new file.
+# Sets EDIT_DROPPED.
+edit_file() {
+    ef_file=$1
+    ef_mode=$2
+    ef_match=$3
+    ef_add=$4
+    ef_header=$5
+    EDIT_DROPPED=0
+    make_private_dir "${ef_file%/*}"
+    TMP_FILE=$ef_file.tmp.$$
     {
-        if [ -f "$CONF_FILE" ]; then
-            while IFS= read -r cu_line || [ -n "$cu_line" ]; do
-                set -f
-                # shellcheck disable=SC2086
-                set -- $cu_line
-                set +f
-                cu_key=${1-}
-                [ "${cu_key#.}" != "$cu_ext" ] || continue
-                printf '%s\n' "$cu_line"
-            done < "$CONF_FILE"
+        if [ -f "$ef_file" ]; then
+            while IFS= read -r ef_line || [ -n "$ef_line" ]; do
+                trim "$ef_line"
+                ef_key=$TRIMMED
+                if [ "$ef_mode" = key ]; then
+                    ef_key=${ef_key%%["$WS"]*}
+                    ef_key=${ef_key#.}
+                fi
+                if [ -n "$ef_match" ] && [ "$ef_key" = "$ef_match" ]; then
+                    EDIT_DROPPED=$((EDIT_DROPPED + 1))
+                    continue
+                fi
+                printf '%s\n' "$ef_line"
+            done < "$ef_file"
         else
-            printf '%s\n' \
-                "# $PROG - user extension map" \
-                "# One entry per line:  <extension> <folder>" \
-                "# A folder of \"-\" disables a built-in extension." \
-                "# Maintained by \"$PROG -a | -e | -r\"; hand edits are fine."
+            printf '%s\n' "$ef_header"
         fi
-        [ -z "$cu_val" ] || printf '%s %s\n' "$cu_ext" "$cu_val"
+        [ -z "$ef_add" ] || printf '%s\n' "$ef_add"
     } > "$TMP_FILE" || die "cannot write $TMP_FILE"
 
-    if [ -L "$CONF_FILE" ]; then
-        # keep a symlinked (dotfiles-managed) configuration a symlink
-        cat -- "$TMP_FILE" > "$CONF_FILE" || die "cannot write $CONF_FILE"
+    if [ -L "$ef_file" ]; then
+        # keep a symlinked (dotfiles-managed) file a symlink
+        cat -- "$TMP_FILE" > "$ef_file" || die "cannot write $ef_file"
         rm -f -- "$TMP_FILE"
     else
-        mv -f -- "$TMP_FILE" "$CONF_FILE" || die "cannot write $CONF_FILE"
+        mv -f -- "$TMP_FILE" "$ef_file" || die "cannot write $ef_file"
     fi
     TMP_FILE=
 }
 
-to_lower() {
-    # ASCII only, on purpose: extensions are matched in the C locale
-    # shellcheck disable=SC2018,SC2019
-    case $1 in
-        *[A-Z]*) LOWER=$(printf '%s\n' "$1" | tr 'A-Z' 'a-z') ;;
-        *) LOWER=$1 ;;
-    esac
-}
+EXT_HEADER="# $PROG - extensions and categories
+# One entry per line:  <extension> <folder>
+# A folder of \"-\" disables a built-in extension.
+# Maintained by \"$PROG -a | -e | -r\"; hand edits are fine."
+
+IGNORE_HEADER="# $PROG - permanent exclusion rules (one per line)
+#
+#   manual.pdf       a file name          *.iso  or  .iso   an extension
+#   backup_*         wildcards * ? [..]   Personal/         a folder
+#   01_inbox/*.zip   a path below the sorted directory
+#
+# A matching file is never moved. Upper/lower case is ignored.
+# Maintained by \"$PROG -i | -I\"; hand edits are fine."
 
 # normalize_ext ARG -> EXT (".Blend" -> "blend")
 normalize_ext() {
@@ -489,7 +907,7 @@ resolve_dirname() {
             ;;
         "$EXT_PREFIX"_*) DIRNAME=$LOWER ;;
         *)
-            if dirname_in_use "$LOWER"; then
+            if dirname_known "$LOWER"; then
                 DIRNAME=$LOWER
             else
                 DIRNAME=${EXT_PREFIX}_$LOWER
@@ -503,16 +921,16 @@ resolve_dirname() {
 store() {
     map_get "$1" || :
     if [ "$MAP_BI" = "$2" ]; then
-        conf_update "$1"
+        edit_file "$EXT_FILE" key "$1" "" "$EXT_HEADER"
     else
-        conf_update "$1" "$2"
+        edit_file "$EXT_FILE" key "$1" "$1 $2" "$EXT_HEADER"
     fi
 }
 
 do_add() {
     normalize_ext "$ARG_EXT"
     load_map
-    resolve_dirname "$EXT" "$1"
+    resolve_dirname "$EXT" "$ARG_CAT"
     if map_get "$EXT"; then
         if [ "$MAP_DIR" = "$DIRNAME" ]; then
             say ".$EXT is already registered: $MAP_DIR"
@@ -530,7 +948,7 @@ do_edit() {
     load_map
     map_get "$EXT" || die ".$EXT is not registered (use -a to register it)"
     de_old=$MAP_DIR
-    resolve_dirname "$EXT" "$1"
+    resolve_dirname "$EXT" "$ARG_CAT"
     if [ "$de_old" = "$DIRNAME" ]; then
         say ".$EXT is unchanged: $DIRNAME"
         return 0
@@ -548,9 +966,9 @@ do_remove() {
     dr_old=$MAP_DIR
     lock_acquire
     if [ -n "$MAP_BI" ]; then
-        conf_update "$EXT" -
+        edit_file "$EXT_FILE" key "$EXT" "$EXT -" "$EXT_HEADER"
     else
-        conf_update "$EXT"
+        edit_file "$EXT_FILE" key "$EXT" "" "$EXT_HEADER"
     fi
     say "removed: .$EXT (was $dr_old); such files now go to $UNKNOWN_DIR"
 }
@@ -558,21 +976,293 @@ do_remove() {
 do_list() {
     load_map
     printf '%-18s %-30s %s\n' EXTENSION FOLDER SOURCE
-    for dl_ext in $AS_EXTS; do
-        map_get "$dl_ext" || continue
-        printf '%-18s %-30s %s\n' ".$dl_ext" "$MAP_DIR" "$MAP_SRC"
-    done | sort
+    map_all | awk 'NF == 3 && !seen[$1]++ && $2 != "-" { printf "%-18s %-30s %s\n", "." $1, $2, $3 }' | sort
 }
 
 do_show() {
     normalize_ext "$ARG_EXT"
     load_map
     if map_get "$EXT"; then
-        printf '.%s -> %s/%s (%s)\n' "$EXT" "$SORTED_DIR" "$MAP_DIR" "$MAP_SRC"
+        if [ "$CFG_USE_SORTED" = yes ]; then
+            printf '.%s -> %s/%s (%s)\n' "$EXT" "$SORTED_DIR" "$MAP_DIR" "$MAP_SRC"
+        else
+            printf '.%s -> %s (%s)\n' "$EXT" "$MAP_DIR" "$MAP_SRC"
+        fi
         return 0
     fi
     printf '.%s is not registered (such files go to %s)\n' "$EXT" "$UNKNOWN_DIR"
     return 1
+}
+
+# ----------------------------------------------------------------------------
+# Exclusion and include rules
+#
+# Rules are data. They are stored as "<origin>|<as typed><TAB><pattern>"
+# lines and only ever used as the pattern of a "case" statement: nothing is
+# expanded against the file system and nothing is executed.
+#   origin: b built-in, g ignore.conf, l .autosortignore, c command line
+# ----------------------------------------------------------------------------
+
+# norm_pattern RAW -> PAT, PAT_RAW (as typed), PAT_TYPE (name|path|dirname|
+# dirpath). Fails with RULE_ERR when RAW is not an acceptable rule.
+norm_pattern() {
+    trim "$1"
+    np=$TRIMMED
+    PAT_RAW=$TRIMMED
+    case $np in
+        '')
+            RULE_ERR="empty pattern"
+            return 1
+            ;;
+        *[[:cntrl:]]*)
+            RULE_ERR="control characters are not allowed in a pattern"
+            return 1
+            ;;
+        *\\*)
+            RULE_ERR="backslashes are not supported in a pattern"
+            return 1
+            ;;
+        '!'*)
+            RULE_ERR="negated rules (!pattern) are not supported"
+            return 1
+            ;;
+        '#'*)
+            RULE_ERR="a pattern cannot start with #"
+            return 1
+            ;;
+    esac
+    if [ "${#np}" -gt 255 ]; then
+        RULE_ERR="pattern too long"
+        return 1
+    fi
+    to_lower "$np"
+    np=$LOWER
+    while :; do
+        case $np in
+            ./*) np=${np#./} ;;
+            *) break ;;
+        esac
+    done
+    np_dir=
+    np_anchored=0
+    while :; do
+        case $np in
+            */)
+                np_dir=dir
+                np=${np%/}
+                ;;
+            *) break ;;
+        esac
+    done
+    while :; do
+        case $np in
+            /*)
+                np_anchored=1
+                np=${np#/}
+                ;;
+            *) break ;;
+        esac
+    done
+    case $np in
+        '')
+            RULE_ERR="empty pattern"
+            return 1
+            ;;
+        .. | ../* | */.. | */../*)
+            RULE_ERR="\"..\" is not allowed in a pattern"
+            return 1
+            ;;
+    esac
+    case $np in
+        */*) PAT_TYPE=${np_dir}path ;;
+        *)
+            if [ "$np_anchored" = 1 ]; then
+                PAT_TYPE=${np_dir}path
+            else
+                PAT_TYPE=${np_dir}name
+                if [ -z "$np_dir" ]; then
+                    # ".pdf" is shorthand for "*.pdf" (hidden files are
+                    # never touched anyway)
+                    case $np in
+                        *[*?[]*) ;;
+                        .[a-z0-9]*) np="*$np" ;;
+                    esac
+                fi
+            fi
+            ;;
+    esac
+    PAT=$np
+}
+
+# add_rule KIND(x|i) ORIGIN RAW - fails with RULE_ERR
+add_rule() {
+    norm_pattern "$3" || return 1
+    ar_e="$2|$PAT_RAW$TAB$PAT$NL"
+    case $1$PAT_TYPE in
+        xname) XN=$XN$ar_e ;;
+        xpath)
+            XP=$XP$ar_e
+            NEED_LREL=1
+            ;;
+        xdirname) XDN=$XDN$ar_e ;;
+        xdirpath)
+            XDP=$XDP$ar_e
+            NEED_LREL=1
+            ;;
+        iname) IN=$IN$ar_e ;;
+        ipath)
+            IP=$IP$ar_e
+            NEED_LREL=1
+            ;;
+        *)
+            RULE_ERR="a folder pattern (ending in /) cannot be used with -f"
+            return 1
+            ;;
+    esac
+}
+
+# match_any LIST STRING -> MATCH (the matching entry)
+match_any() {
+    [ -n "$1" ] || return 1
+    ma_ifs=$IFS
+    IFS=$NL
+    for ma_e in $1; do
+        # the rule is a pattern by design, hence unquoted
+        # shellcheck disable=SC2254
+        case $2 in
+            ${ma_e##*"$TAB"})
+                MATCH=$ma_e
+                IFS=$ma_ifs
+                return 0
+                ;;
+        esac
+    done
+    IFS=$ma_ifs
+    return 1
+}
+
+# rule_text ENTRY -> RULE_TEXT (for messages)
+rule_text() {
+    rx_raw=${1#*|}
+    rx_raw=${rx_raw%%"$TAB"*}
+    case ${1%%|*} in
+        b) RULE_TEXT="built-in rule $rx_raw" ;;
+        g) RULE_TEXT="rule \"$rx_raw\" in ignore.conf" ;;
+        l) RULE_TEXT="rule \"$rx_raw\" in $LOCAL_IGNORE" ;;
+        *) RULE_TEXT="-x \"$rx_raw\"" ;;
+    esac
+}
+
+# load_ignore_file FILE ORIGIN - an invalid rule stops the run: a rule
+# that cannot be honoured must never be silently dropped
+load_ignore_file() {
+    [ -e "$1" ] || return 0
+    [ -f "$1" ] && [ -r "$1" ] || die "cannot read $1"
+    li_n=0
+    while IFS= read -r li_line || [ -n "$li_line" ]; do
+        li_n=$((li_n + 1))
+        trim "$li_line"
+        case $TRIMMED in
+            '' | '#'*) continue ;;
+        esac
+        add_rule x "$2" "$TRIMMED" ||
+            die "$1:$li_n: $RULE_ERR - fix or remove this rule (nothing was changed)"
+    done < "$1"
+}
+
+# load_cli_rules KIND LIST
+load_cli_rules() {
+    [ -n "$2" ] || return 0
+    lr_ifs=$IFS
+    IFS=$NL
+    for lr_p in $2; do
+        IFS=$lr_ifs
+        add_rule "$1" c "$lr_p" || usage_die "invalid pattern '$lr_p': $RULE_ERR"
+        IFS=$NL
+    done
+    IFS=$lr_ifs
+}
+
+# load_rules - every source, in the documented order
+load_rules() {
+    for lr_b in $BUILTIN_RULES; do
+        add_rule x b "$lr_b" || die "internal error: built-in rule $lr_b"
+    done
+    load_ignore_file "$IGNORE_FILE" g
+    [ -z "$ROOT" ] || load_ignore_file "$ROOT/$LOCAL_IGNORE" l
+    load_cli_rules x "$CLI_X"
+    load_cli_rules i "$CLI_F"
+}
+
+# print_rules FILE - the rules of FILE as written, for -L
+print_rules() {
+    pr_n=0
+    if [ -f "$1" ] && [ -r "$1" ]; then
+        while IFS= read -r pr_line || [ -n "$pr_line" ]; do
+            trim "$pr_line"
+            case $TRIMMED in
+                '' | '#'*) continue ;;
+            esac
+            pr_n=$((pr_n + 1))
+            show "$TRIMMED"
+            if norm_pattern "$TRIMMED"; then
+                printf '  %s\n' "$SHOWN"
+            else
+                printf '  %s    <- INVALID: %s\n' "$SHOWN" "$RULE_ERR"
+            fi
+        done < "$1"
+    fi
+    [ "$pr_n" -gt 0 ] || printf '  (none)\n'
+}
+
+do_ignore_list() {
+    printf 'Built-in safety rules (always on):\n'
+    printf '  hidden files and folders, symbolic links, devices, sockets and FIFOs\n'
+    if [ "$CFG_MIN_AGE" -gt 0 ]; then
+        printf '  files modified less than %s second(s) ago (may still be written)\n' "$CFG_MIN_AGE"
+    fi
+    printf '  files with a partial download next to them (name.part, name.crdownload, ...)\n'
+    printf '  %s\n' "$BUILTIN_RULES"
+    printf '\nGlobal rules (%s):\n' "$IGNORE_FILE"
+    print_rules "$IGNORE_FILE"
+    if [ "$HAVE_DIR" = 1 ]; then
+        resolve_target "$ARG_DIR"
+        printf '\nRules of this directory (%s/%s):\n' "$ROOT" "$LOCAL_IGNORE"
+        print_rules "$ROOT/$LOCAL_IGNORE"
+    else
+        printf '\nA directory can have its own rules in a %s file (shown with -L -d DIR).\n' "$LOCAL_IGNORE"
+    fi
+}
+
+do_ignore_add() {
+    norm_pattern "$ARG_RULE" || usage_die "invalid pattern '$ARG_RULE': $RULE_ERR"
+    trim "$ARG_RULE"
+    ia_rule=$TRIMMED
+    if [ -f "$IGNORE_FILE" ]; then
+        while IFS= read -r ia_line || [ -n "$ia_line" ]; do
+            trim "$ia_line"
+            if [ "$TRIMMED" = "$ia_rule" ]; then
+                say "already ignored: $ia_rule"
+                return 0
+            fi
+        done < "$IGNORE_FILE"
+    fi
+    lock_acquire
+    edit_file "$IGNORE_FILE" line "" "$ia_rule" "$IGNORE_HEADER"
+    say "ignored from now on: $ia_rule"
+}
+
+do_ignore_remove() {
+    trim "$ARG_RULE"
+    ir_rule=$TRIMMED
+    case $ir_rule in
+        '' | '#'*) usage_die "invalid pattern '$ARG_RULE'" ;;
+    esac
+    [ -f "$IGNORE_FILE" ] || die "no such rule: $ir_rule"
+    lock_acquire
+    edit_file "$IGNORE_FILE" line "$ir_rule" "" "$IGNORE_HEADER"
+    [ "$EDIT_DROPPED" -gt 0 ] || die "no such rule: $ir_rule (see $PROG -L)"
+    say "no longer ignored: $ir_rule"
 }
 
 # ----------------------------------------------------------------------------
@@ -591,11 +1281,9 @@ resolve_target() {
     [ -d "$rt_path" ] || die "not a directory: $1"
     ROOT=$(cd -P -- "$rt_path" 2>/dev/null && pwd -P) || die "cannot enter directory: $1"
     case $ROOT in
+        *[[:cntrl:]]*) die "directory name contains control characters" ;;
         /*) ;;
         *) die "cannot resolve directory: $1" ;;
-    esac
-    case $ROOT in
-        *[[:cntrl:]]*) die "directory name contains control characters" ;;
     esac
 }
 
@@ -645,7 +1333,7 @@ protected_reason() {
             return 0
             ;;
     esac
-    for pr_mark in .git .hg .svn; do
+    for pr_mark in .git .hg .svn .bzr; do
         if [ -e "$ROOT/$pr_mark" ]; then
             REASON="it looks like a version-controlled project ($pr_mark found)"
             return 0
@@ -664,30 +1352,61 @@ require_real_dir_or_absent() {
     fi
 }
 
+# open_target - everything a sort, a duplicate scan or a report needs
+open_target() {
+    resolve_target "$ARG_DIR"
+    if protected_reason; then
+        die "refusing to work on $ROOT: $REASON"
+    fi
+    [ -r "$ROOT" ] && [ -x "$ROOT" ] || die "cannot read directory: $ROOT"
+    if [ "$CFG_USE_SORTED" = yes ]; then
+        DEST_BASE=$ROOT/$SORTED_DIR
+        require_real_dir_or_absent "$DEST_BASE"
+    else
+        DEST_BASE=$ROOT
+    fi
+    require_real_dir_or_absent "$ROOT/$UNKNOWN_DIR"
+}
+
+# fs_id DIR -> FS_ID (file system and mount point of DIR; "" if unknown)
+fs_id() {
+    FS_ID=$(df -P "$1" 2>/dev/null | awk 'NR == 2 { $2 = $3 = $4 = $5 = ""; print }') || FS_ID=
+}
+
+# same_fs DIR - DIR is on the file system of ROOT, so that moving a file
+# there is a rename: atomic, needing no free space, keeping all metadata
+same_fs() {
+    case $FS_CHECKED in
+        *"$NL$1$NL"*) return 0 ;;
+    esac
+    if [ -n "$ROOT_FS" ]; then
+        fs_id "$1"
+        [ -z "$FS_ID" ] || [ "$FS_ID" = "$ROOT_FS" ] || return 1
+    fi
+    FS_CHECKED=$FS_CHECKED$1$NL
+}
+
 # ----------------------------------------------------------------------------
 # Classification
 # ----------------------------------------------------------------------------
 
-# classify NAME
+# classify NAME LNAME (LNAME = NAME in lower case)
 #   C_EXT     extension used for the decision ("" = none usable)
 #   C_DIR     destination folder ("" = not registered)
 #   C_STEM, C_SUFFIX   NAME split where a clash counter can be inserted
-#   C_LNAME   NAME in lower case
 # The longest registered extension wins: "a.tar.gz" is "tar.gz", not "gz".
 classify() {
     C_EXT=
     C_DIR=
     C_STEM=$1
     C_SUFFIX=
-    to_lower "$1"
-    C_LNAME=$LOWER
 
-    case $C_LNAME in
+    case $2 in
         *.*) ;;
         *) return 0 ;;
     esac
-    cl_e1=${C_LNAME##*.}
-    cl_r1=${C_LNAME%.*}
+    cl_e1=${2##*.}
+    cl_r1=${2%.*}
     [ -n "$cl_r1" ] || return 0
     valid_segment "$cl_e1" || return 0
     C_EXT=$cl_e1
@@ -730,35 +1449,60 @@ classify() {
     return 0
 }
 
-# in_progress PATH - partial downloads and temporary files (uses C_LNAME)
-in_progress() {
-    case $C_LNAME in
-        *.part | *.partial | *.crdownload | *.download | *.opdownload | \
-        *.fdmdownload | *.aria2 | *.filepart | *.dtapart | *.tmp | *.temp | \
-        *.swp | *.'!qb' | *.'!ut' | *.'bc!')
-            return 0
-            ;;
-    esac
-    for ip_s in part crdownload aria2 partial filepart '!qB'; do
-        if [ -e "$1.$ip_s" ]; then
+# has_partial_sibling PATH - a download of PATH is still in progress
+has_partial_sibling() {
+    for hp_s in part crdownload aria2 partial filepart '!qB'; do
+        if [ -e "$1.$hp_s" ] || [ -L "$1.$hp_s" ]; then
             return 0
         fi
     done
     return 1
 }
 
+# is_recent PATH - modified within the last CFG_MIN_AGE seconds. A time
+# stamp well in the future is a clock problem, not a file being written.
+is_recent() {
+    [ "$CFG_MIN_AGE" -gt 0 ] && [ -n "$REF_OLD" ] || return 1
+    is_newer "$1" "$REF_OLD" || return 1
+    [ -n "$REF_FUT" ] && is_newer "$1" "$REF_FUT" && return 1
+    return 0
+}
+
 # ----------------------------------------------------------------------------
 # Moving files
 # ----------------------------------------------------------------------------
 
+jlog() { [ "$DRY_RUN" = 1 ] || printf '%s\n' "$1" >&3; }
+
+# fingerprint PATH -> FP ("mode uid gid size")
+fingerprint() {
+    fp_out=$(ls -dn -- "$1" 2>/dev/null) || return 1
+    # shellcheck disable=SC2086
+    set -- $fp_out
+    [ "$#" -ge 5 ] || return 1
+    is_number "$5" 20 || return 1
+    fp_mode=${1%"${1#??????????}"}
+    FP="$fp_mode $3 $4 $5"
+}
+
 # ensure_dir PATH - create one directory level; refuse anything that is not
-# a real directory. Sets ENSURE_ERR on failure.
+# a real, writable directory on the file system of ROOT. Sets ENSURE_ERR.
 ensure_dir() {
     if [ -L "$1" ]; then
         ENSURE_ERR="${1#"$ROOT"/} is a symbolic link"
         return 1
     fi
-    [ ! -d "$1" ] || return 0
+    if [ -d "$1" ]; then
+        if [ ! -w "$1" ] || [ ! -x "$1" ]; then
+            ENSURE_ERR="${1#"$ROOT"/} is not writable"
+            return 1
+        fi
+        if ! same_fs "$1"; then
+            ENSURE_ERR="${1#"$ROOT"/} is on another file system"
+            return 1
+        fi
+        return 0
+    fi
     if [ -e "$1" ]; then
         ENSURE_ERR="${1#"$ROOT"/} exists but is not a directory"
         return 1
@@ -768,17 +1512,19 @@ ensure_dir() {
         ENSURE_ERR="cannot create ${1#"$ROOT"/}"
         return 1
     fi
-    printf 'K %s\n' "$1" >&3
-    JOURNAL_ENTRIES=$((JOURNAL_ENTRIES + 1))
+    FS_CHECKED=$FS_CHECKED$1$NL
+    enc_path "$1"
+    printf 'K %s\n' "$ENC" >&3
+    TXN_CHANGES=$((TXN_CHANGES + 1))
 }
 
-# reserve_exact PATH - atomically create PATH as an empty file; fails when
-# anything already has that name (noclobber = O_CREAT|O_EXCL).
+# create_exclusive PATH - atomically create PATH as an empty file; fails
+# when anything already has that name (noclobber = O_CREAT|O_EXCL).
 # It runs in the shell itself, not in a child process: a Ctrl-C reaches every
 # process of the terminal, and a child killed right after creating the file
-# would leave a stray placeholder behind. ("true" is a regular built-in, so
-# a failed redirection only makes it fail; it does not end the script.)
-reserve_exact() {
+# would leave it behind. ("true" and "printf" are regular built-ins, so a
+# failed redirection only makes them fail; it does not end the script.)
+create_exclusive() {
     set -C
     if { true > "$1"; } 2>/dev/null; then
         set +C
@@ -788,11 +1534,38 @@ reserve_exact() {
     return 1
 }
 
-# reserve_target DIR STEM SUFFIX -> TARGET
+# reserve_name PATH - atomically create PATH as a placeholder: a small file
+# that names the transaction it belongs to. The file to move is then renamed
+# over it, which is how "never overwrite" is made race-free. A placeholder
+# is recognisable, so one that a crash leaves behind is never mistaken for
+# a real file, and a real file is never mistaken for a placeholder.
+reserve_name() {
+    set -C
+    if { printf '%s %s\n' "$PH_PREFIX" "$PH_ID" > "$1"; } 2>/dev/null; then
+        set +C
+        return 0
+    fi
+    set +C
+    return 1
+}
+
+# empty_file PATH - a regular file with no content. A placeholder that was
+# being created when the run was killed looks like this.
+empty_file() { [ -f "$1" ] && [ ! -L "$1" ] && [ ! -s "$1" ]; }
+
+# is_placeholder PATH - PATH is a name reserved by the transaction PH_ID
+is_placeholder() {
+    [ -n "$PH_ID" ] && [ -f "$1" ] && [ ! -L "$1" ] && [ -r "$1" ] || return 1
+    ip_head=$(dd if="$1" bs=96 count=1 2>/dev/null | tr -d '\000') || return 1
+    [ "$ip_head" = "$PH_PREFIX $PH_ID" ]
+}
+
+# reserve_target DIR STEM SUFFIX -> TARGET, RT_CLASH
 # Find a free name in DIR (STEM+SUFFIX, STEM_1+SUFFIX, ...) and reserve it.
-# In a dry run the name is only computed.
+# In a preview the name is only computed.
 reserve_target() {
     rt_n=0
+    RT_CLASH=0
     TARGET=$1/$2$3
     while :; do
         if [ ! -e "$TARGET" ] && [ ! -L "$TARGET" ]; then
@@ -806,61 +1579,75 @@ reserve_target() {
                         return 0
                         ;;
                 esac
-            elif reserve_exact "$TARGET"; then
-                return 0
-            elif [ ! -e "$TARGET" ] && [ ! -L "$TARGET" ]; then
-                # not a lost race (permissions, read-only file system,
-                # name too long, ...): give up on this file
-                return 1
+            else
+                # the name is logged before it is reserved, so that a
+                # crash can never leave an unknown placeholder behind
+                enc_path "$TARGET"
+                if ! printf 'R %s\n' "$ENC" >&3; then
+                    ABORTED=1
+                    return 1
+                fi
+                if reserve_name "$TARGET"; then
+                    return 0
+                fi
+                if [ ! -e "$TARGET" ] && [ ! -L "$TARGET" ]; then
+                    # not a lost race (permissions, read-only file system,
+                    # name too long, ...): give up on this file
+                    return 1
+                fi
             fi
         fi
         rt_n=$((rt_n + 1))
+        RT_CLASH=1
         [ "$rt_n" -le 9999 ] || return 1
         TARGET=$1/${2}_${rt_n}${3}
     done
 }
 
-# drop_placeholder - remove a reserved name whose move did not happen.
-# The placeholder is only removed while the source still exists, i.e. while
-# it is certain that the empty file is ours and not the moved file.
+# drop_placeholder - release a reserved name whose move did not happen
 drop_placeholder() {
-    if [ -n "$PENDING" ] &&
-        { [ -e "$PENDING_SRC" ] || [ -L "$PENDING_SRC" ]; } &&
-        [ -f "$PENDING" ] && [ ! -L "$PENDING" ] && [ ! -s "$PENDING" ]; then
+    if [ -n "$PENDING" ] && is_placeholder "$PENDING"; then
         rm -f -- "$PENDING"
     fi
     PENDING=
-    PENDING_SRC=
 }
 
-# commit_move SRC TARGET - TARGET is an empty placeholder created by us
+# commit_move SRC TARGET - TARGET is a placeholder reserved by us. The
+# result is verified: the source must be gone and the target must be the
+# file, not the placeholder.
 commit_move() {
     PENDING=$2
-    PENDING_SRC=$1
-    if MOVE_ERR=$(mv -f -- "$1" "$2" 2>&1); then
+    if MOVE_ERR=$(mv -f -- "$1" "$2" 2>&1) &&
+        [ ! -e "$1" ] && [ ! -L "$1" ] && [ -f "$2" ] && [ ! -L "$2" ]; then
         PENDING=
-        PENDING_SRC=
+        MOVE_ERR=
         return 0
     fi
-    if [ ! -e "$1" ] && [ ! -L "$1" ] && [ -f "$2" ]; then
+    # mv reported a failure, or the result is not what it should be
+    if [ ! -e "$1" ] && [ ! -L "$1" ] && [ -f "$2" ] && [ ! -L "$2" ] && ! is_placeholder "$2"; then
         # mv was interrupted after it had renamed the file: the move is done
         PENDING=
-        PENDING_SRC=
+        MOVE_ERR=
         return 0
     fi
     drop_placeholder
-    [ -n "$MOVE_ERR" ] || MOVE_ERR="mv failed"
+    [ -n "$MOVE_ERR" ] || MOVE_ERR="the move could not be verified"
     return 1
 }
 
-skip() { # NAME REASON
-    N_SKIPPED=$((N_SKIPPED + 1))
-    line skipped "$1 ($2)"
+fail() { # NAME REASON
+    N_ERRORS=$((N_ERRORS + 1))
+    printf '  %s%-9s%s %s (%s)\n' "$C_ERR" FAILED "$C_OFF" "$1" "$2" >&2
 }
 
-fail() { # NAME REASON
-    N_FAILED=$((N_FAILED + 1))
-    printf '  %-9s %s (%s)\n' FAILED "$1" "$2" >&2
+# protect NAME CODE REASON PATH - a file left alone by a safety rule
+protect() {
+    N_PROTECTED=$((N_PROTECTED + 1))
+    if [ "$DRY_RUN" = 0 ]; then
+        enc_path "$4"
+        jlog "X $2 $ENC"
+    fi
+    line "$C_SKIP" skipped "$1 ($3)"
 }
 
 note_unregistered() { # EXT ("" = no extension)
@@ -868,402 +1655,1622 @@ note_unregistered() { # EXT ("" = no extension)
         N_NOEXT=$((N_NOEXT + 1))
         return 0
     fi
-    as_encode "$1"
-    nu_c=0
-    eval "nu_c=\${AS_UNK_$AS_ENC-0}"
-    [ "$nu_c" -ne 0 ] || UNK_EXTS="$UNK_EXTS $1"
-    eval "AS_UNK_$AS_ENC=$((nu_c + 1))"
+    case $UNK in
+        *"$NL$1 "*)
+            nu_tail=${UNK#*"$NL$1 "}
+            nu_c=${nu_tail%%"$NL"*}
+            UNK=${UNK%%"$NL$1 "*}$NL$1\ $((nu_c + 1))$NL${nu_tail#*"$NL"}
+            ;;
+        *) UNK=$UNK$1\ 1$NL ;;
+    esac
 }
 
-# sort_file PATH MODE - MODE "all": sort or send to 99_unknown;
-#                       MODE "known": only move files that are now registered
+# sort_file PATH MODE
+#   MODE "all":   sort the file, or park it in 99_unknown
+#   MODE "known": only move a file whose extension is registered by now
+# Order of decisions: exclusion rules, include filter, safety checks,
+# classification, move.
 sort_file() {
     sf_src=$1
     sf_name=${1##*/}
     sf_rel=${1#"$ROOT"/}
+    to_lower "$sf_name"
+    sf_lname=$LOWER
+    classify "$sf_name" "$sf_lname"
+    if [ -n "$C_DIR" ]; then
+        sf_kind=sorted
+        sf_dest=$DEST_BASE/$C_DIR
+    else
+        [ "$2" = all ] || return 0
+        sf_kind=unknown
+        sf_dest=$ROOT/$UNKNOWN_DIR
+    fi
+    [ "${sf_src%/*}" != "$sf_dest" ] || return 0
 
-    case $sf_name in
-        *[[:cntrl:]]*)
-            if [ "$2" = all ]; then
-                skip "$(printf '%s' "$sf_rel" | tr -c '[:print:]' '?')" \
-                    "control characters in the name"
-            fi
+    N_SCANNED=$((N_SCANNED + 1))
+    show "$sf_rel"
+    sf_show=$SHOWN
+
+    if [ "$sf_src" = "$SELF" ]; then
+        protect "$sf_show" self "this is $PROG itself" "$sf_src"
+        return 0
+    fi
+
+    # 1. exclusion rules have priority over everything else
+    sf_lrel=$sf_lname
+    if [ "$NEED_LREL" = 1 ]; then
+        to_lower "$sf_rel"
+        sf_lrel=$LOWER
+    fi
+    if match_any "$XN" "$sf_lname" || match_any "$XP" "$sf_lrel"; then
+        rule_text "$MATCH"
+        case $MATCH in
+            'b|'*) protect "$sf_show" partial "partial or temporary file" "$sf_src" ;;
+            *)
+                N_EXCLUDED=$((N_EXCLUDED + 1))
+                if [ "$DRY_RUN" = 0 ]; then
+                    enc_path "$sf_src"
+                    jlog "X excluded $ENC"
+                fi
+                line "$C_SKIP" excluded "$sf_show ($RULE_TEXT)"
+                ;;
+        esac
+        return 0
+    fi
+
+    # 2. include filter
+    if [ -n "$IN$IP" ] && ! match_any "$IN" "$sf_lname" && ! match_any "$IP" "$sf_lrel"; then
+        N_UNSELECTED=$((N_UNSELECTED + 1))
+        vline "" "kept" "$sf_show (not selected by -f)"
+        return 0
+    fi
+
+    # 3. safety checks
+    if has_partial_sibling "$sf_src"; then
+        protect "$sf_show" partial "its download is still in progress" "$sf_src"
+        return 0
+    fi
+    if is_recent "$sf_src"; then
+        protect "$sf_show" recent "modified less than ${CFG_MIN_AGE}s ago, may still be written" "$sf_src"
+        return 0
+    fi
+
+    # 4. destination
+    if [ "$sf_kind" = sorted ] && [ "$DEST_BASE" != "$ROOT" ] && ! ensure_dir "$DEST_BASE"; then
+        fail "$sf_show" "$ENSURE_ERR"
+        return 0
+    fi
+    if ! ensure_dir "$sf_dest"; then
+        fail "$sf_show" "$ENSURE_ERR"
+        return 0
+    fi
+    # the move is logged before anything is created (S, F), again when the
+    # name is reserved (R, D) and once more when it is verified (C)
+    sf_fp=
+    if [ "$DRY_RUN" = 0 ]; then
+        if ! fingerprint "$sf_src"; then
+            fail "$sf_show" "cannot read the file status"
+            return 0
+        fi
+        sf_fp=$FP
+        sf_flag=
+        if [ -n "$REF_FUT" ] && is_newer "$sf_src" "$REF_FUT"; then
+            sf_flag=" future"
+        fi
+        enc_path "$sf_src"
+        if ! printf 'S %s\nF %s%s\n' "$ENC" "$sf_fp" "$sf_flag" >&3; then
+            # no log, no move
+            ABORTED=1
+            fail "$sf_show" "cannot write the transaction log; stopping"
+            return 0
+        fi
+    fi
+    if ! reserve_target "$sf_dest" "$C_STEM" "$C_SUFFIX"; then
+        fail "$sf_show" "cannot create a file in ${sf_dest#"$ROOT"/}"
+        return 0
+    fi
+    case $TARGET in
+        "$ROOT"/*) ;;
+        *)
+            PENDING=$TARGET
+            drop_placeholder
+            fail "$sf_show" "internal error: destination outside the directory"
             return 0
             ;;
     esac
-    if [ "$sf_src" = "$SELF" ]; then
-        skip "$sf_rel" "this is $PROG itself"
-        return 0
+    sf_note=
+    if [ "$RT_CLASH" = 1 ] && [ -f "$sf_dest/$sf_name" ] && [ ! -L "$sf_dest/$sf_name" ] &&
+        cmp -s "$sf_src" "$sf_dest/$sf_name"; then
+        N_DUPES=$((N_DUPES + 1))
+        show "$sf_name"
+        sf_note=" (duplicate: same content as the existing $SHOWN)"
     fi
 
-    classify "$sf_name"
-    if [ -z "$C_DIR" ] && [ "$2" = known ]; then
-        return 0
-    fi
-    if in_progress "$sf_src"; then
-        skip "$sf_rel" "partial or temporary file"
-        return 0
-    fi
-
-    if [ -n "$C_DIR" ]; then
-        sf_kind=sorted
-        sf_dest=$ROOT/$SORTED_DIR/$C_DIR
-        if ! { ensure_dir "$ROOT/$SORTED_DIR" && ensure_dir "$sf_dest"; }; then
-            fail "$sf_rel" "$ENSURE_ERR"
-            return 0
-        fi
-    else
-        sf_kind=unknown
-        sf_dest=$ROOT/$UNKNOWN_DIR
-        if ! ensure_dir "$sf_dest"; then
-            fail "$sf_rel" "$ENSURE_ERR"
-            return 0
-        fi
-    fi
-
-    if ! reserve_target "$sf_dest" "$C_STEM" "$C_SUFFIX"; then
-        fail "$sf_rel" "cannot create a file in ${sf_dest#"$ROOT"/}"
-        return 0
-    fi
-
+    # 5. move
     if [ "$DRY_RUN" = 0 ]; then
-        # write-ahead: the journal knows about the move before it happens
-        printf 'S %s\nD %s\n' "$sf_src" "$TARGET" >&3
-        JOURNAL_ENTRIES=$((JOURNAL_ENTRIES + 1))
-        if ! commit_move "$sf_src" "$TARGET"; then
-            fail "$sf_rel" "$MOVE_ERR"
+        enc_path "$TARGET"
+        if ! printf 'D %s\n' "$ENC" >&3; then
+            ABORTED=1
+            PENDING=$TARGET
+            drop_placeholder
+            fail "$sf_show" "cannot write the transaction log; stopping"
             return 0
         fi
+        if ! commit_move "$sf_src" "$TARGET"; then
+            fail "$sf_show" "$MOVE_ERR"
+            return 0
+        fi
+        if fingerprint "$TARGET"; then
+            printf 'C %s\n' "$FP" >&3
+            [ "$FP" = "$sf_fp" ] || warn "$sf_show changed while it was being moved"
+        else
+            printf 'C %s\n' "$sf_fp" >&3
+        fi
+        TXN_CHANGES=$((TXN_CHANGES + 1))
     fi
 
-    line "$sf_kind" "$sf_rel -> ${TARGET#"$ROOT"/}"
+    show "${TARGET#"$ROOT"/}"
     if [ "$sf_kind" = sorted ]; then
         N_SORTED=$((N_SORTED + 1))
+        line "$C_OK" sorted "$sf_show -> $SHOWN$sf_note"
     else
         N_UNKNOWN=$((N_UNKNOWN + 1))
         note_unregistered "$C_EXT"
+        line "$C_WARN" unknown "$sf_show -> $SHOWN$sf_note"
     fi
 }
 
-# sort_source DIR MODE - handle the regular files directly inside DIR
-sort_source() {
-    for ss_f in "$1"/*; do
-        [ "$INTERRUPTED" = 0 ] || break
-        if [ -L "$ss_f" ]; then
-            [ "$2" != all ] || skip "${ss_f#"$ROOT"/}" "symbolic link"
+# dir_excluded DIR - DIR matches an exclusion rule (sets MATCH)
+dir_excluded() {
+    de_name=${1##*/}
+    to_lower "$de_name"
+    de_ln=$LOWER
+    de_lr=$de_ln
+    if [ "$NEED_LREL" = 1 ]; then
+        to_lower "${1#"$ROOT"/}"
+        de_lr=$LOWER
+    fi
+    match_any "$XN$XDN" "$de_ln" || match_any "$XP$XDP" "$de_lr"
+}
+
+# dir_allowed DIR - may -R take files from DIR?
+dir_allowed() {
+    da_name=${1##*/}
+    case $da_name in
+        "$SORTED_DIR" | "$UNKNOWN_DIR") return 1 ;;
+    esac
+    if [ "${1%/*}" = "$ROOT" ]; then
+        [ "$da_name" != "$INBOX_DIR" ] || return 1
+        if [ "$CFG_USE_SORTED" = no ] && dirname_known "$da_name"; then
+            return 1
+        fi
+    fi
+    show "${1#"$ROOT"/}/"
+    da_show=$SHOWN
+    if dir_excluded "$1"; then
+        rule_text "$MATCH"
+        N_DIRS_SKIPPED=$((N_DIRS_SKIPPED + 1))
+        if [ "$DRY_RUN" = 0 ]; then
+            enc_path "$1"
+            jlog "X excluded-dir $ENC"
+        fi
+        line "$C_SKIP" excluded "$da_show ($RULE_TEXT)"
+        return 1
+    fi
+    for da_m in $PROJECT_MARKS; do
+        if [ -e "$1/$da_m" ] || [ -L "$1/$da_m" ]; then
+            N_DIRS_SKIPPED=$((N_DIRS_SKIPPED + 1))
+            if [ "$DRY_RUN" = 0 ]; then
+                enc_path "$1"
+                jlog "X project $ENC"
+            fi
+            line "$C_SKIP" skipped "$da_show (looks like a project: $da_m found)"
+            return 1
+        fi
+    done
+    return 0
+}
+
+# walk DIR DEPTH MODE - handle the entries of DIR. Symbolic links are never
+# followed; devices, sockets and FIFOs are ignored; sub-directories are
+# only entered with -R.
+walk() {
+    if [ ! -r "$1" ] || [ ! -x "$1" ]; then
+        warn "cannot read ${1#"$ROOT"/}; skipped"
+        return 0
+    fi
+    if [ ! -w "$1" ]; then
+        show "${1#"$ROOT"/}/"
+        N_DIRS_SKIPPED=$((N_DIRS_SKIPPED + 1))
+        line "$C_SKIP" skipped "$SHOWN (folder not writable: its files cannot be moved)"
+        return 0
+    fi
+    set +f
+    for w_e in "$1"/*; do
+        set -f
+        [ "$INTERRUPTED$ABORTED" = 00 ] || break
+        if [ -L "$w_e" ]; then
+            if [ "$3" = all ]; then
+                N_SCANNED=$((N_SCANNED + 1))
+                show "${w_e#"$ROOT"/}"
+                protect "$SHOWN" symlink "symbolic link" "$w_e"
+            fi
             continue
         fi
-        [ -f "$ss_f" ] || continue
-        sort_file "$ss_f" "$2"
+        if [ -d "$w_e" ]; then
+            [ "$RECURSIVE" = 1 ] && [ "$3" = all ] || continue
+            dir_allowed "$w_e" || continue
+            if [ "$2" -ge "$MAX_DEPTH" ]; then
+                warn "${w_e#"$ROOT"/}: too deep, not entered"
+                continue
+            fi
+            walk "$w_e" "$(($2 + 1))" "$3"
+            continue
+        fi
+        if [ ! -f "$w_e" ]; then
+            if [ -e "$w_e" ]; then
+                show "${w_e#"$ROOT"/}"
+                vline "" "kept" "$SHOWN (not a regular file)"
+            fi
+            continue
+        fi
+        sort_file "$w_e" "$3"
     done
+    set -f
 }
 
 # ----------------------------------------------------------------------------
-# Journal
+# Transactions
+#
+# One log per run, in $JOURNAL_DIR:
+#   <ID>.open      being written (left behind only by a crash)
+#   <ID>.journal   finished, can be undone
+#   <ID>.partial   undone, but some files had to stay
+#   <ID>.undone    undone
+# Records (paths in enc_path form):
+#   I id / B begin / T directory / K created folder
+#   S source, F state before                  written before anything happens
+#   R name about to be reserved, D final name written before the move
+#   C state after                             written after the verified move
+#   X reason path                             file left alone
+#   E key=value ...                           end of the run
+#   V name about to be reserved by an undo / U key=value ...   undo
 # ----------------------------------------------------------------------------
 
 journal_prune() {
-    for jp_kind in journal undone; do
-        set -- "$JOURNAL_DIR"/*."$jp_kind"
-        [ -f "$1" ] || continue
-        while [ "$#" -gt "$JOURNAL_KEEP" ]; do
-            rm -f -- "$1"
-            shift
-        done
+    set +f
+    set -- "$JOURNAL_DIR"/*.journal "$JOURNAL_DIR"/*.partial "$JOURNAL_DIR"/*.undone
+    set -f
+    jp_n=0
+    for jp_f in "$@"; do
+        [ ! -f "$jp_f" ] || jp_n=$((jp_n + 1))
+    done
+    [ "$jp_n" -gt "$CFG_KEEP" ] || return 0
+    # oldest first: transaction names start with their date
+    jp_list=$(for jp_f in "$@"; do [ ! -f "$jp_f" ] || printf '%s\n' "${jp_f##*/}"; done | sort)
+    for jp_f in $jp_list; do
+        [ "$jp_n" -gt "$CFG_KEEP" ] || break
+        case $jp_f in
+            */* | .* | *[!0-9a-z.-]*) continue ;;
+        esac
+        rm -f -- "$JOURNAL_DIR/$jp_f"
+        jp_n=$((jp_n - 1))
     done
 }
 
-journal_open() {
+txn_begin() {
     make_private_dir "$JOURNAL_DIR"
-    jo_stamp=$(date '+%Y%m%d-%H%M%S') || die "cannot read the clock"
-    for jo_f in "$JOURNAL_DIR/$jo_stamp"-*; do
-        if [ -e "$jo_f" ]; then
-            # keep journal names strictly ordered in time
-            sleep 1
-            jo_stamp=$(date '+%Y%m%d-%H%M%S')
-            break
-        fi
+    tb_stamp=$(date '+%Y%m%d-%H%M%S') || die "cannot read the clock"
+    tb_date=$(date '+%Y-%m-%d %H:%M:%S') || die "cannot read the clock"
+    tb_n=1
+    while :; do
+        case $tb_n in
+            ?) tb_seq=00$tb_n ;;
+            ??) tb_seq=0$tb_n ;;
+            *) tb_seq=$tb_n ;;
+        esac
+        TXN_ID=$tb_stamp-$tb_seq
+        set +f
+        set -- "$JOURNAL_DIR/$TXN_ID".*
+        set -f
+        [ -e "$1" ] || break
+        tb_n=$((tb_n + 1))
+        [ "$tb_n" -le 999 ] || die "too many transactions in one second"
     done
-    JOURNAL=$JOURNAL_DIR/$jo_stamp-$$.journal
-    reserve_exact "$JOURNAL" || die "cannot create journal: $JOURNAL"
-    exec 3>> "$JOURNAL"
-    printf '# %s journal v1\nT %s\n' "$PROG" "$ROOT" >&3
-    JOURNAL_ENTRIES=0
+    TXN_FILE=$JOURNAL_DIR/$TXN_ID.open
+    create_exclusive "$TXN_FILE" || die "cannot create the transaction log: $TXN_FILE"
+    exec 3>> "$TXN_FILE"
+    enc_path "$ROOT"
+    printf '# %s transaction log v2\nI %s\nB %s\nT %s\n' "$PROG" "$TXN_ID" "$tb_date" "$ENC" >&3
+    TXN_CHANGES=0
+    PH_ID=$TXN_ID
 }
 
-journal_close() {
+# txn_end STATUS - close the log; a run that changed nothing leaves none
+txn_end() {
+    now_epoch || EPOCH=
+    te_end=$(date '+%Y-%m-%dT%H:%M:%S') || te_end=-
+    printf 'E status=%s scanned=%s moved=%s sorted=%s unknown=%s skipped=%s excluded=%s errors=%s duplicates=%s epoch=%s end=%s\n' \
+        "$1" "$N_SCANNED" "$((N_SORTED + N_UNKNOWN))" "$N_SORTED" "$N_UNKNOWN" \
+        "$((N_EXCLUDED + N_PROTECTED))" "$N_EXCLUDED" "$N_ERRORS" "$N_DUPES" "$EPOCH" "$te_end" >&3
     exec 3>&-
-    if [ "$JOURNAL_ENTRIES" -eq 0 ]; then
-        rm -f -- "$JOURNAL"
+    if [ "$TXN_CHANGES" -eq 0 ]; then
+        rm -f -- "$TXN_FILE"
+        TXN_ID=
+    else
+        mv -f -- "$TXN_FILE" "$JOURNAL_DIR/$TXN_ID.journal" ||
+            warn "cannot close the transaction log: $TXN_FILE"
     fi
     journal_prune
+}
+
+# parse_txn FILE -> T_* (summary of a transaction log)
+parse_txn() {
+    T_ID=
+    T_BEGIN=-
+    T_ROOT=
+    T_VERSION=2
+    T_STATUS=
+    T_EPOCH=
+    T_SCANNED=-
+    T_MOVED=0
+    T_SKIPPED=0
+    T_ERRORS=0
+    T_UNDO=
+    T_LASTV=
+    pt_pairs=0
+    pt_first=1
+    while IFS= read -r pt_l || [ -n "$pt_l" ]; do
+        if [ "$pt_first" = 1 ]; then
+            pt_first=0
+            case $pt_l in
+                *'journal v1'*) T_VERSION=1 ;;
+            esac
+        fi
+        case $pt_l in
+            'I '*) T_ID=${pt_l#??} ;;
+            'B '*) T_BEGIN=${pt_l#??} ;;
+            'T '*) T_ROOT=${pt_l#??} ;;
+            'D '*) pt_pairs=$((pt_pairs + 1)) ;;
+            'C '*) T_MOVED=$((T_MOVED + 1)) ;;
+            'X '*) T_SKIPPED=$((T_SKIPPED + 1)) ;;
+            'U '*)
+                T_UNDO=${pt_l#??}
+                T_LASTV=
+                ;;
+            'V '*) T_LASTV=${pt_l#??} ;;
+            'E '*)
+                for pt_kv in ${pt_l#??}; do
+                    pt_v=${pt_kv#*=}
+                    case $pt_kv in
+                        status=*)
+                            case $pt_v in
+                                COMPLETED | INTERRUPTED) T_STATUS=$pt_v ;;
+                            esac
+                            ;;
+                        epoch=*) ! is_number "$pt_v" 12 || T_EPOCH=$pt_v ;;
+                        scanned=*) ! is_number "$pt_v" 9 || T_SCANNED=$pt_v ;;
+                        skipped=*) ! is_number "$pt_v" 9 || T_SKIPPED=$pt_v ;;
+                        errors=*) ! is_number "$pt_v" 9 || T_ERRORS=$pt_v ;;
+                    esac
+                done
+                ;;
+        esac
+    done < "$1"
+    if [ "$T_VERSION" = 1 ]; then
+        T_MOVED=$pt_pairs
+    else
+        dec_path "$T_ROOT"
+        T_ROOT=$DEC
+    fi
+    pt_base=${1##*/}
+    [ -n "$T_ID" ] || T_ID=${pt_base%.*}
+    case ${pt_base##*.} in
+        open) T_STATUS=INTERRUPTED ;;
+        undone) T_STATUS=UNDONE ;;
+        partial) T_STATUS="PARTLY UNDONE" ;;
+        *) [ -n "$T_STATUS" ] || T_STATUS=COMPLETED ;;
+    esac
+}
+
+under_root() { # PATH ROOT - PATH is strictly inside ROOT, without ".." steps
+    case $1 in
+        */../* | */.. | */./* | */.) return 1 ;;
+        "$2"/?*) return 0 ;;
+    esac
+    return 1
+}
+
+# recover_one FILE - close a log that a crash left open. Only the one move
+# that was in flight needs attention:
+#   - already done: it is confirmed (C);
+#   - name reserved, file not moved yet: the move is completed. Completing
+#     it needs no deletion and gives the same result whether or not a
+#     leftover "mv" of the dead run is still about to do the same rename;
+#   - anything else is left exactly as it is.
+recover_one() {
+    ro_root=
+    ro_src=
+    ro_dst=
+    ro_res=
+    ro_fp=
+    ro_moved=0
+    ro_changes=0
+    ro_skipped=0
+    while IFS= read -r ro_l || [ -n "$ro_l" ]; do
+        case $ro_l in
+            'T '*) ro_root=${ro_l#??} ;;
+            'K '*) ro_changes=$((ro_changes + 1)) ;;
+            'S '*)
+                ro_src=${ro_l#??}
+                ro_dst=
+                ro_res=
+                ro_fp=
+                ;;
+            'F '*) ro_fp=${ro_l#??} ;;
+            'R '*) ro_res=${ro_l#??} ;;
+            'D '*) ro_dst=${ro_l#??} ;;
+            'X '*) ro_skipped=$((ro_skipped + 1)) ;;
+            'C '*)
+                ro_moved=$((ro_moved + 1))
+                ro_src=
+                ;;
+        esac
+    done < "$1"
+    dec_path "$ro_root"
+    ro_root=$DEC
+    ro_id=${1##*/}
+    ro_id=${ro_id%.open}
+    ro_saved_id=$PH_ID
+    PH_ID=$ro_id
+
+    ro_target=${ro_dst:-$ro_res}
+    if [ -n "$ro_src" ] && [ -n "$ro_target" ] && valid_id "$ro_id"; then
+        dec_path "$ro_src"
+        ro_src=$DEC
+        dec_path "$ro_target"
+        ro_target=$DEC
+        if under_root "$ro_src" "$ro_root" && under_root "$ro_target" "$ro_root"; then
+            ro_done=0
+            ro_size=${ro_fp% future}
+            ro_size=${ro_size##* }
+            if [ ! -e "$ro_src" ] && [ ! -L "$ro_src" ]; then
+                # the source is gone: the move had happened, unless what
+                # sits at the destination is only the reserved name
+                if [ -f "$ro_target" ] && [ ! -L "$ro_target" ] && ! is_placeholder "$ro_target" &&
+                    { [ -s "$ro_target" ] || [ "$ro_size" = 0 ]; }; then
+                    ro_done=1
+                fi
+            elif [ -f "$ro_src" ] && [ ! -L "$ro_src" ]; then
+                # the source is still there: complete the move if the name
+                # is reserved. A name that was logged (R) but not confirmed
+                # (D) may hold a placeholder that was still being written.
+                if is_placeholder "$ro_target" || { [ -z "$ro_dst" ] && empty_file "$ro_target"; }; then
+                    ro_ph=$PH_ID
+                    empty_file "$ro_target" && PH_ID=
+                    if commit_move "$ro_src" "$ro_target"; then
+                        ro_done=1
+                    fi
+                    PH_ID=$ro_ph
+                fi
+            fi
+            if [ "$ro_done" = 1 ]; then
+                if [ -z "$ro_dst" ]; then
+                    enc_path "$ro_target"
+                    printf 'D %s\n' "$ENC" >> "$1"
+                fi
+                if fingerprint "$ro_target"; then
+                    printf 'C %s\n' "$FP" >> "$1"
+                else
+                    printf 'C %s\n' "${ro_fp% future}" >> "$1"
+                fi
+                ro_moved=$((ro_moved + 1))
+            fi
+        fi
+    fi
+    PH_ID=$ro_saved_id
+    PENDING=
+    MOVE_ERR=
+
+    now_epoch || EPOCH=
+    ro_end=$(date '+%Y-%m-%dT%H:%M:%S') || ro_end=-
+    printf 'E status=INTERRUPTED scanned=- moved=%s skipped=%s errors=0 epoch=%s end=%s recovered=yes\n' \
+        "$ro_moved" "$ro_skipped" "$EPOCH" "$ro_end" >> "$1"
+    if [ "$((ro_moved + ro_changes))" -eq 0 ]; then
+        rm -f -- "$1"
+        return 0
+    fi
+    mv -f -- "$1" "${1%.open}.journal" || {
+        warn "cannot close the transaction log: $1"
+        return 0
+    }
+    printf '%s: recovered the interrupted transaction %s (%s file(s) had been moved; undo with: %s -u %s)\n' \
+        "$PROG" "$ro_id" "$ro_moved" "$PROG" "$ro_id" >&2
+}
+
+# sweep_tmp - remove the temporary files of runs that died
+sweep_tmp() {
+    set +f
+    set -- "$STATE_DIR"/tmp.*
+    set -f
+    for sw_f in "$@"; do
+        [ -f "$sw_f" ] || continue
+        sw_pid=${sw_f##*/tmp.}
+        sw_pid=${sw_pid%%.*}
+        is_number "$sw_pid" 10 || continue
+        [ "$sw_pid" != "$$" ] || continue
+        kill -0 "$sw_pid" 2>/dev/null && continue
+        rm -f -- "$sw_f"
+    done
+}
+
+# recover_open - called with the lock held: any open log belongs to a run
+# that died
+recover_open() {
+    sweep_tmp
+    [ -d "$JOURNAL_DIR" ] || return 0
+    set +f
+    set -- "$JOURNAL_DIR"/*.open
+    set -f
+    for rc_f in "$@"; do
+        [ -f "$rc_f" ] || continue
+        recover_one "$rc_f"
+    done
 }
 
 # ----------------------------------------------------------------------------
 # Sort
 # ----------------------------------------------------------------------------
 
-do_sort() {
-    resolve_target "$ARG_DIR"
-    if protected_reason; then
-        die "refusing to sort $ROOT: $REASON"
+# make_refs - reference files for "modified a moment ago" and "time stamp in
+# the future"
+make_refs() {
+    make_private_dir "$STATE_DIR"
+    REF_OLD=$STATE_DIR/tmp.$$.old
+    REF_FUT=$STATE_DIR/tmp.$$.future
+    if now_epoch && make_ref "$REF_OLD" "$EPOCH" "-$CFG_MIN_AGE" &&
+        make_ref "$REF_FUT" "$EPOCH" "$FUTURE_SLACK"; then
+        return 0
     fi
-    [ -r "$ROOT" ] && [ -x "$ROOT" ] || die "cannot read directory: $ROOT"
-    require_real_dir_or_absent "$ROOT/$SORTED_DIR"
-    require_real_dir_or_absent "$ROOT/$UNKNOWN_DIR"
+    rm -f -- "$REF_OLD" "$REF_FUT"
+    REF_OLD=
+    REF_FUT=
+    if [ "$CFG_MIN_AGE" -gt 0 ]; then
+        warn "cannot tell how old files are here; the 'still being written' check is off"
+    fi
+}
+
+send_notification() { # TEXT
+    [ "$NOTIFY" = 1 ] || [ "$CFG_NOTIFY" = yes ] || return 0
+    if command -v notify-send > /dev/null 2>&1; then
+        notify-send "$PROG" "$1" > /dev/null 2>&1 || :
+    elif [ "$NOTIFY" = 1 ]; then
+        warn "notify-send was not found: no desktop notification"
+    fi
+}
+
+do_sort() {
+    open_target
     load_map
+    load_rules
+    if [ "$DRY_RUN" = 0 ]; then
+        [ -w "$ROOT" ] || die "directory is not writable: $ROOT"
+    fi
+    fs_id "$ROOT"
+    ROOT_FS=$FS_ID
+    FS_CHECKED=$NL$ROOT$NL
+    make_refs
 
     if [ "$DRY_RUN" = 1 ]; then
-        say "Dry run - nothing will be changed in $ROOT"
+        say "${C_BOLD}Preview of $ROOT - nothing will be changed$C_OFF"
     else
-        [ -w "$ROOT" ] || die "directory is not writable: $ROOT"
         lock_acquire
-        journal_open
-        say "Sorting $ROOT"
+        recover_open
+        txn_begin
+        say "${C_BOLD}Sorting $ROOT$C_OFF"
     fi
 
-    sort_source "$ROOT" all
+    walk "$ROOT" 0 all
 
     ds_inbox=$ROOT/$INBOX_DIR
     if [ -L "$ds_inbox" ]; then
         warn "$INBOX_DIR is a symbolic link; not sorted"
-    elif [ -d "$ds_inbox" ]; then
-        sort_source "$ds_inbox" all
+    elif [ -d "$ds_inbox" ] && [ "$INTERRUPTED$ABORTED" = 00 ]; then
+        if dir_excluded "$ds_inbox"; then
+            rule_text "$MATCH"
+            N_DIRS_SKIPPED=$((N_DIRS_SKIPPED + 1))
+            line "$C_SKIP" excluded "$INBOX_DIR/ ($RULE_TEXT)"
+        else
+            walk "$ds_inbox" 1 all
+        fi
     fi
 
     # files parked earlier whose extension has been registered since
-    if [ -d "$ROOT/$UNKNOWN_DIR" ]; then
-        sort_source "$ROOT/$UNKNOWN_DIR" known
+    if [ -d "$ROOT/$UNKNOWN_DIR" ] && [ "$INTERRUPTED$ABORTED" = 00 ]; then
+        walk "$ROOT/$UNKNOWN_DIR" 1 known
     fi
 
-    [ "$DRY_RUN" = 1 ] || journal_close
-    [ "$INTERRUPTED" = 0 ] || say "Interrupted; the files moved so far can be restored with '$PROG -u'."
-
-    ds_total=$((N_SORTED + N_UNKNOWN))
-    if [ "$DRY_RUN" = 1 ]; then
-        say "Would move $ds_total file(s): $N_SORTED sorted, $N_UNKNOWN unknown; $N_SKIPPED skipped, $N_FAILED failed."
-    else
-        say "Moved $ds_total file(s): $N_SORTED sorted, $N_UNKNOWN unknown; $N_SKIPPED skipped, $N_FAILED failed."
+    ds_status=COMPLETED
+    [ "$INTERRUPTED$ABORTED" = 00 ] || ds_status=INTERRUPTED
+    ds_id=
+    if [ "$DRY_RUN" = 0 ]; then
+        txn_end "$ds_status"
+        ds_id=$TXN_ID
     fi
 
-    if [ -n "$UNK_EXTS" ] && [ "$QUIET" = 0 ]; then
-        printf 'Unregistered extensions:'
-        for ds_e in $UNK_EXTS; do
-            as_encode "$ds_e"
-            ds_c=0
-            eval "ds_c=\$AS_UNK_$AS_ENC"
-            printf ' .%s (%s)' "$ds_e" "$ds_c"
-        done
+    ds_moved=$((N_SORTED + N_UNKNOWN))
+    ds_skipped=$((N_EXCLUDED + N_PROTECTED))
+    if [ "$QUIET" = 0 ]; then
         printf '\n'
-        ds_first=${UNK_EXTS# }
-        ds_first=${ds_first%% *}
-        say "  Register one with '$PROG -a .$ds_first <category>' and run $PROG again."
+        if [ "$DRY_RUN" = 1 ]; then
+            printf 'Transaction: (preview)\n'
+        elif [ -n "$ds_id" ]; then
+            printf 'Transaction: %s\n' "$ds_id"
+        else
+            printf 'Transaction: (none: nothing was moved)\n'
+        fi
+        printf 'Directory:   %s\n' "$ROOT"
+        printf 'Scanned:     %s\n' "$N_SCANNED"
+        if [ "$DRY_RUN" = 1 ]; then
+            printf 'Would move:  %s (%s sorted, %s unknown)\n' "$ds_moved" "$N_SORTED" "$N_UNKNOWN"
+        else
+            printf 'Moved:       %s (%s sorted, %s unknown)\n' "$ds_moved" "$N_SORTED" "$N_UNKNOWN"
+        fi
+        printf 'Skipped:     %s (%s excluded by a rule, %s protected)\n' "$ds_skipped" "$N_EXCLUDED" "$N_PROTECTED"
+        [ "$N_UNSELECTED" -eq 0 ] || printf 'Not selected: %s (did not match -f)\n' "$N_UNSELECTED"
+        [ "$N_DIRS_SKIPPED" -eq 0 ] || printf 'Folders:     %s left alone\n' "$N_DIRS_SKIPPED"
+        [ "$N_DUPES" -eq 0 ] || printf 'Duplicates:  %s (kept under a new name; see %s -D)\n' "$N_DUPES" "$PROG"
+        printf 'Errors:      %s\n' "$N_ERRORS"
+        printf 'Status:      %s\n' "$ds_status"
+
+        if [ "$UNK" != "$NL" ]; then
+            printf 'Unregistered extensions:'
+            ds_ifs=$IFS
+            IFS=$NL
+            ds_first=
+            for ds_e in $UNK; do
+                [ -n "$ds_first" ] || ds_first=${ds_e%% *}
+                printf ' .%s (%s)' "${ds_e%% *}" "${ds_e#* }"
+            done
+            IFS=$ds_ifs
+            printf '\n'
+            printf "  Register one with '%s -a .%s <category>' and run %s again.\n" "$PROG" "$ds_first" "$PROG"
+        fi
+        if [ -n "$ds_id" ]; then
+            printf 'Undo with:   %s -u\n' "$PROG"
+        fi
+        if [ "$INTERRUPTED$ABORTED" != 00 ]; then
+            printf 'Interrupted: the files not handled yet were left where they are.\n'
+        fi
     fi
-    if [ "$DRY_RUN" = 0 ] && [ "$ds_total" -gt 0 ]; then
-        say "Undo with: $PROG -u"
+
+    if [ "$DRY_RUN" = 0 ]; then
+        if [ "$N_ERRORS" -gt 0 ]; then
+            send_notification "$ROOT: $ds_moved file(s) moved, $N_ERRORS error(s)"
+        elif [ "$ds_moved" -gt 0 ]; then
+            send_notification "$ROOT: $ds_moved file(s) moved"
+        fi
     fi
-    [ "$N_FAILED" -eq 0 ]
+    [ "$N_ERRORS" -eq 0 ]
 }
 
 # ----------------------------------------------------------------------------
 # Undo
 # ----------------------------------------------------------------------------
 
-undo_one() { # SRC DST - put DST back at SRC
-    uo_rel=${1#"$U_ROOT"/}
-    uo_reldst=${2#"$U_ROOT"/}
+# undo_one SRC DST STATE FLAG - put DST back at SRC, unless that would be
+# unsafe: the file changed since it was sorted, or SRC is taken again
+undo_one() {
+    show "${1#"$U_ROOT"/}"
+    uo_rel=$SHOWN
+    show "${2#"$U_ROOT"/}"
+    uo_reldst=$SHOWN
 
     if [ -L "$2" ] || [ ! -f "$2" ]; then
-        if [ -e "$1" ] || [ -L "$1" ]; then
+        if is_placeholder "$1"; then
+            # a name reserved by an earlier undo that died, for a file
+            # that is gone by now: release it
+            [ "$DRY_RUN" = 1 ] || rm -f -- "$1"
+            U_KEPT=$((U_KEPT + 1))
+            line "$C_WARN" missing "$uo_reldst (no longer there)"
+        elif [ -e "$1" ] || [ -L "$1" ]; then
             U_INPLACE=$((U_INPLACE + 1))
         else
-            U_LEFT=$((U_LEFT + 1))
-            line missing "$uo_reldst (no longer there)"
+            U_KEPT=$((U_KEPT + 1))
+            line "$C_WARN" missing "$uo_reldst (no longer there)"
         fi
         return 0
     fi
+    uo_reserved=0
     if [ -e "$1" ] || [ -L "$1" ]; then
-        U_LEFT=$((U_LEFT + 1))
-        line conflict "$uo_rel exists again; $uo_reldst left in place"
+        if is_placeholder "$1"; then
+            # reserved by an earlier undo of this transaction that died
+            uo_reserved=1
+        elif [ -n "$T_LASTV" ] && empty_file "$1" && enc_path "$1" && [ "$ENC" = "$T_LASTV" ]; then
+            # the same, killed while the placeholder was being written
+            uo_reserved=1
+        else
+            U_KEPT=$((U_KEPT + 1))
+            line "$C_WARN" kept "$uo_reldst ($uo_rel exists again)"
+            return 0
+        fi
+    fi
+    if [ ! -d "${1%/*}" ] || [ -L "${1%/*}" ]; then
+        U_KEPT=$((U_KEPT + 1))
+        line "$C_WARN" kept "$uo_reldst (the original folder of $uo_rel is gone)"
         return 0
     fi
-    if [ ! -d "${1%/*}" ]; then
-        U_LEFT=$((U_LEFT + 1))
-        line conflict "original folder of $uo_rel is gone; $uo_reldst left in place"
-        return 0
+    if [ -n "$3" ]; then
+        if ! fingerprint "$2" || [ "$FP" != "$3" ]; then
+            U_KEPT=$((U_KEPT + 1))
+            line "$C_WARN" kept "$uo_reldst (changed since it was sorted)"
+            return 0
+        fi
+        if [ -n "$REF_UNDO" ] && [ "$4" != future ] && is_newer "$2" "$REF_UNDO"; then
+            U_KEPT=$((U_KEPT + 1))
+            line "$C_WARN" kept "$uo_reldst (modified since it was sorted)"
+            return 0
+        fi
     fi
     if [ "$DRY_RUN" = 1 ]; then
         U_RESTORED=$((U_RESTORED + 1))
-        line restore "$uo_reldst -> $uo_rel"
+        line "$C_OK" restore "$uo_reldst -> $uo_rel"
         return 0
     fi
-    if reserve_exact "$1" && commit_move "$2" "$1"; then
+    if [ "$uo_reserved" = 0 ]; then
+        enc_path "$1"
+        if ! printf 'V %s\n' "$ENC" >> "$TXN_PATH"; then
+            U_KEPT=$((U_KEPT + 1))
+            printf '  %s%-9s%s %s (%s)\n' "$C_ERR" FAILED "$C_OFF" "$uo_reldst" "cannot write the transaction log" >&2
+            return 0
+        fi
+    fi
+    if { [ "$uo_reserved" = 1 ] || reserve_name "$1"; } && commit_move "$2" "$1"; then
         U_RESTORED=$((U_RESTORED + 1))
-        line restored "$uo_reldst -> $uo_rel"
+        line "$C_OK" restored "$uo_reldst -> $uo_rel"
     else
-        U_LEFT=$((U_LEFT + 1))
-        printf '  %-9s %s (%s)\n' FAILED "$uo_reldst" "${MOVE_ERR:-cannot create $uo_rel}" >&2
+        U_KEPT=$((U_KEPT + 1))
+        printf '  %s%-9s%s %s (%s)\n' "$C_ERR" FAILED "$C_OFF" "$uo_reldst" "${MOVE_ERR:-cannot create $uo_rel}" >&2
     fi
     MOVE_ERR=
 }
 
-under_root() { # PATH - PATH is strictly inside U_ROOT, without ".." steps
+# undo_pair SRC DST STATE FLAG - paths as stored in the log
+undo_pair() {
+    if [ "$T_VERSION" = 1 ]; then
+        up_src=$1
+        up_dst=$2
+    else
+        dec_path "$1"
+        up_src=$DEC
+        dec_path "$2"
+        up_dst=$DEC
+    fi
+    if under_root "$up_src" "$U_ROOT" && under_root "$up_dst" "$U_ROOT"; then
+        undo_one "$up_src" "$up_dst" "$3" "$4"
+    else
+        warn "log entry ignored (outside $U_ROOT)"
+    fi
+}
+
+valid_id() {
     case $1 in
-        */../* | */.. | */./* | */.) return 1 ;;
-        "$U_ROOT"/?*) return 0 ;;
+        '' | *[!0-9-]* | -* | *-) return 1 ;;
+        [0-9]*-[0-9]*-[0-9]*) ;;
+        *) return 1 ;;
     esac
-    return 1
+    [ "${#1}" -le 40 ]
+}
+
+# find_txn [ID] -> TXN_PATH - the log of ID, or the newest one that can be
+# undone
+find_txn() {
+    TXN_PATH=
+    if [ -n "$1" ]; then
+        valid_id "$1" || usage_die "not a transaction ID: $1 (see $PROG -H)"
+        for ft_k in journal partial undone open; do
+            if [ -f "$JOURNAL_DIR/$1.$ft_k" ]; then
+                TXN_PATH=$JOURNAL_DIR/$1.$ft_k
+                return 0
+            fi
+        done
+        return 1
+    fi
+    [ -d "$JOURNAL_DIR" ] || return 1
+    set +f
+    set -- "$JOURNAL_DIR"/*.journal
+    set -f
+    for ft_f in "$@"; do
+        [ ! -f "$ft_f" ] || TXN_PATH=$ft_f
+    done
+    [ -n "$TXN_PATH" ]
 }
 
 do_undo() {
-    du_journal=
-    for du_j in "$JOURNAL_DIR"/*.journal; do
-        [ ! -f "$du_j" ] || du_journal=$du_j
-    done
-    if [ -z "$du_journal" ]; then
+    if [ "$DRY_RUN" = 0 ]; then
+        lock_acquire
+        recover_open
+    fi
+    if ! find_txn "$ARG_ID"; then
+        [ -z "$ARG_ID" ] || die "no such transaction: $ARG_ID (see $PROG -H)"
         say "Nothing to undo."
         return 0
     fi
-
-    U_ROOT=
-    while IFS= read -r du_line || [ -n "$du_line" ]; do
-        case $du_line in
-            'T '*)
-                U_ROOT=${du_line#??}
-                break
-                ;;
-        esac
-    done < "$du_journal"
-    case $U_ROOT in
-        /?*) ;;
-        *) die "damaged journal (no target directory): $du_journal" ;;
+    case $TXN_PATH in
+        *.undone)
+            say "Transaction $ARG_ID has already been undone."
+            return 0
+            ;;
+        *.open) die "transaction $ARG_ID was interrupted; run '$PROG -u $ARG_ID' without -p to repair and undo it" ;;
     esac
-    [ -d "$U_ROOT" ] || die "directory not available: $U_ROOT (journal kept: $du_journal)"
+    parse_txn "$TXN_PATH"
+    case $T_ROOT in
+        /?*) ;;
+        *) die "damaged transaction log (no directory): $TXN_PATH" ;;
+    esac
+    U_ROOT=$T_ROOT
+    PH_ID=$T_ID
+    [ -d "$U_ROOT" ] || die "directory not available: $U_ROOT (transaction $T_ID kept)"
+
+    REF_UNDO=
+    if [ "$T_VERSION" != 1 ] && [ -n "$T_EPOCH" ]; then
+        make_private_dir "$STATE_DIR"
+        REF_UNDO=$STATE_DIR/tmp.$$.undo
+        if ! make_ref "$REF_UNDO" "$T_EPOCH" 1; then
+            rm -f -- "$REF_UNDO"
+            REF_UNDO=
+        fi
+    fi
 
     U_RESTORED=0
     U_INPLACE=0
-    U_LEFT=0
+    U_KEPT=0
     MOVE_ERR=
     du_dirs=
     du_src=
+    du_dst=
+    du_flag=
 
     if [ "$DRY_RUN" = 1 ]; then
-        say "Dry run - would undo the last sort of $U_ROOT"
+        say "${C_BOLD}Preview: undo of transaction $T_ID in $U_ROOT - nothing will be changed$C_OFF"
     else
-        lock_acquire
-        say "Undoing the last sort of $U_ROOT"
+        say "${C_BOLD}Undoing transaction $T_ID in $U_ROOT$C_OFF"
     fi
 
     while IFS= read -r du_line || [ -n "$du_line" ]; do
         [ "$INTERRUPTED" = 0 ] || break
         case $du_line in
-            'S '*) du_src=${du_line#??} ;;
+            'S '*)
+                du_src=${du_line#??}
+                du_dst=
+                du_flag=
+                ;;
             'D '*)
                 du_dst=${du_line#??}
-                if [ -n "$du_src" ] && under_root "$du_src" && under_root "$du_dst"; then
-                    undo_one "$du_src" "$du_dst"
-                else
-                    warn "journal entry ignored: $du_dst"
+                if [ "$T_VERSION" = 1 ]; then
+                    [ -z "$du_src" ] || undo_pair "$du_src" "$du_dst" "" ""
+                    du_src=
+                fi
+                ;;
+            'F '*)
+                case $du_line in
+                    *' future') du_flag=future ;;
+                esac
+                ;;
+            'C '*)
+                if [ -n "$du_src" ] && [ -n "$du_dst" ]; then
+                    undo_pair "$du_src" "$du_dst" "${du_line#??}" "$du_flag"
                 fi
                 du_src=
+                du_dst=
                 ;;
             'K '*)
                 # newest first, so that folders are removed inside-out
                 du_dirs="${du_line#??}$NL$du_dirs"
                 ;;
         esac
-    done < "$du_journal"
+    done < "$TXN_PATH"
 
     if [ "$INTERRUPTED" = 1 ]; then
-        say "Interrupted; run '$PROG -u' again to finish."
+        say "Interrupted; run '$PROG -u $T_ID' again to finish."
         return 1
     fi
 
-    if [ "$DRY_RUN" = 0 ]; then
-        # remove the folders that run created, but only if they are empty
-        du_ifs=$IFS
-        IFS=$NL
-        set -f
-        for du_d in $du_dirs; do
-            if under_root "$du_d" && [ -d "$du_d" ] && [ ! -L "$du_d" ]; then
-                rmdir -- "$du_d" 2>/dev/null
-            fi
-        done
-        set +f
-        IFS=$du_ifs
-        mv -f -- "$du_journal" "${du_journal%.journal}.undone" ||
-            warn "cannot archive journal: $du_journal"
-        journal_prune
-        say "Restored $U_RESTORED file(s); $U_INPLACE already in place, $U_LEFT left where they are."
-    else
-        say "Would restore $U_RESTORED file(s); $U_INPLACE already in place, $U_LEFT would stay where they are."
+    if [ "$DRY_RUN" = 1 ]; then
+        say ""
+        say "Would restore $U_RESTORED file(s); $U_INPLACE already in place, $U_KEPT would stay where they are."
+        [ "$U_KEPT" -eq 0 ]
+        return
     fi
-    [ "$U_LEFT" -eq 0 ]
+
+    # the folders this transaction created are removed again, but only
+    # those, and only if they are empty
+    du_ifs=$IFS
+    IFS=$NL
+    for du_d in $du_dirs; do
+        IFS=$du_ifs
+        if [ "$T_VERSION" != 1 ]; then
+            dec_path "$du_d"
+            du_d=$DEC
+        fi
+        if under_root "$du_d" "$U_ROOT" && [ -d "$du_d" ] && [ ! -L "$du_d" ]; then
+            rmdir -- "$du_d" 2>/dev/null
+        fi
+        IFS=$NL
+    done
+    IFS=$du_ifs
+
+    du_end=$(date '+%Y-%m-%dT%H:%M:%S') || du_end=-
+    printf 'U restored=%s inplace=%s kept=%s end=%s\n' "$U_RESTORED" "$U_INPLACE" "$U_KEPT" "$du_end" >> "$TXN_PATH"
+    if [ "$U_KEPT" -eq 0 ]; then
+        du_new=${TXN_PATH%.*}.undone
+    else
+        du_new=${TXN_PATH%.*}.partial
+    fi
+    [ "$TXN_PATH" = "$du_new" ] || mv -f -- "$TXN_PATH" "$du_new" ||
+        warn "cannot update the transaction log: $TXN_PATH"
+    journal_prune
+
+    say ""
+    say "Restored $U_RESTORED file(s); $U_INPLACE already in place, $U_KEPT left where they are."
+    if [ "$U_KEPT" -gt 0 ]; then
+        say "Nothing was overwritten. Retry later with: $PROG -u $T_ID"
+    fi
+    send_notification "$U_ROOT: $U_RESTORED file(s) restored"
+    [ "$U_KEPT" -eq 0 ]
 }
 
 # ----------------------------------------------------------------------------
-# Main
+# History and statistics
 # ----------------------------------------------------------------------------
 
-set_action() {
-    [ -z "$ACTION" ] || usage_die "options -$ACTION and -$1 cannot be combined"
+# shellcheck disable=SC2016
+HISTORY_AWK='
+function clean(s) { gsub(/[\001-\037\177]/, "?", s); return s }
+function flush(    st, n, ext, parts) {
+    if (file == "") return
+    n = split(file, parts, ".")
+    ext = parts[n]
+    if (id == "") { id = file; sub(/^.*\//, "", id); sub(/\.[a-z]+$/, "", id) }
+    if (v1) moved = pairs
+    if (ext == "open") st = (running == 1) ? "RUNNING" : "INTERRUPTED"
+    else if (ext == "undone") st = "UNDONE"
+    else if (ext == "partial") st = "PARTLY UNDONE"
+    else if (status == "INTERRUPTED") st = "INTERRUPTED"
+    else st = "COMPLETED"
+    printf "%-20s %-19s %6d %7d %6d  %-13s %s\n", clean(id), clean(begin), moved, skipped, errors, st, clean(root)
+}
+FNR == 1 {
+    flush()
+    file = FILENAME; id = ""; begin = "-"; root = "?"; status = ""
+    moved = 0; skipped = 0; errors = 0; pairs = 0
+    v1 = ($0 ~ /journal v1/) ? 1 : 0
+}
+/^I / { id = substr($0, 3) }
+/^B / { begin = substr($0, 3) }
+/^T / { root = substr($0, 3) }
+/^D / { pairs++ }
+/^C / { moved++ }
+/^X / { skipped++ }
+/^E / {
+    k = split($0, f, " ")
+    for (i = 2; i <= k; i++) {
+        if (f[i] ~ /^status=/) status = substr(f[i], 8)
+        else if (f[i] ~ /^errors=[0-9]+$/) errors = substr(f[i], 8) + 0
+        else if (f[i] ~ /^skipped=[0-9]+$/) skipped = substr(f[i], 9) + 0
+    }
+}
+END { flush() }'
+
+# shellcheck disable=SC2016
+STATS_AWK='
+FNR == 1 { n++; ext = FILENAME; sub(/^.*\./, "", ext); kind[ext]++; v1 = ($0 ~ /journal v1/) ? 1 : 0 }
+/^C / { moved++ }
+/^D / { if (v1) moved++ }
+/^U / {
+    k = split($0, f, " ")
+    for (i = 2; i <= k; i++) if (f[i] ~ /^restored=[0-9]+$/) restored += substr(f[i], 10)
+}
+END { printf "%d %d %d %d %d %d %d\n", n, kind["journal"], kind["undone"], kind["partial"], kind["open"], moved, restored }'
+
+do_history() {
+    if [ -n "$ARG_ID" ]; then
+        find_txn "$ARG_ID" || die "no such transaction: $ARG_ID (see $PROG -H)"
+        parse_txn "$TXN_PATH"
+        show "$T_ROOT"
+        printf 'Transaction: %s\n' "$T_ID"
+        printf 'Date:        %s\n' "$T_BEGIN"
+        printf 'Directory:   %s\n' "$SHOWN"
+        printf 'Scanned:     %s\n' "$T_SCANNED"
+        printf 'Moved:       %s\n' "$T_MOVED"
+        printf 'Skipped:     %s\n' "$T_SKIPPED"
+        printf 'Errors:      %s\n' "$T_ERRORS"
+        printf 'Status:      %s\n' "$T_STATUS"
+        [ -z "$T_UNDO" ] || printf 'Undo:        %s\n' "$T_UNDO"
+        if [ "$VERBOSE" = 0 ]; then
+            printf 'Add -V to list the files.\n'
+            return 0
+        fi
+        printf '\n'
+        dh_src=
+        while IFS= read -r dh_line || [ -n "$dh_line" ]; do
+            case $dh_line in
+                'S '*) dh_src=${dh_line#??} ;;
+                'D '*)
+                    dh_dst=${dh_line#??}
+                    if [ "$T_VERSION" != 1 ]; then
+                        dec_path "$dh_src"
+                        dh_src=$DEC
+                        dec_path "$dh_dst"
+                        dh_dst=$DEC
+                    fi
+                    show "${dh_src#"$T_ROOT"/}"
+                    dh_a=$SHOWN
+                    show "${dh_dst#"$T_ROOT"/}"
+                    printf '  %-9s %s -> %s\n' moved "$dh_a" "$SHOWN"
+                    ;;
+                'X '*)
+                    dh_rest=${dh_line#??}
+                    dec_path "${dh_rest#* }"
+                    show "${DEC#"$T_ROOT"/}"
+                    printf '  %-9s %s (%s)\n' skipped "$SHOWN" "${dh_rest%% *}"
+                    ;;
+            esac
+        done < "$TXN_PATH"
+        return 0
+    fi
+
+    if [ -d "$JOURNAL_DIR" ]; then
+        set +f
+        set -- "$JOURNAL_DIR"/*.open "$JOURNAL_DIR"/*.journal "$JOURNAL_DIR"/*.partial "$JOURNAL_DIR"/*.undone
+        set -f
+    else
+        set --
+    fi
+    dh_n=$#
+    while [ "$dh_n" -gt 0 ]; do
+        [ ! -f "$1" ] || set -- "$@" "$1"
+        shift
+        dh_n=$((dh_n - 1))
+    done
+    if [ "$#" -eq 0 ]; then
+        say "No transactions recorded yet."
+        return 0
+    fi
+    printf '%-20s %-19s %6s %7s %6s  %-13s %s\n' TRANSACTION DATE MOVED SKIPPED ERRORS STATUS DIRECTORY
+    dh_running=0
+    lock_read_pid
+    if [ -n "$LOCK_PID" ] && kill -0 "$LOCK_PID" 2>/dev/null; then
+        dh_running=1
+    fi
+    awk -v running="$dh_running" "$HISTORY_AWK" "$@" | sort -r
+    printf "\nDetails: %s -H ID [-V]    Undo: %s -u [ID]\n" "$PROG" "$PROG"
+}
+
+# count_files DIR -> COUNT (regular files directly inside DIR)
+count_files() {
+    COUNT=0
+    [ -d "$1" ] && [ ! -L "$1" ] && [ -r "$1" ] && [ -x "$1" ] || return 0
+    set +f
+    for cf_f in "$1"/*; do
+        set -f
+        if [ -f "$cf_f" ] && [ ! -L "$cf_f" ]; then
+            COUNT=$((COUNT + 1))
+        fi
+    done
+    set -f
+}
+
+do_stats() {
+    load_map
+    if [ "$HAVE_DIR" = 1 ]; then
+        open_target
+        printf 'Folders of %s\n' "$ROOT"
+        st_total=0
+        set +f
+        for st_d in "$DEST_BASE"/*; do
+            set -f
+            [ -d "$st_d" ] && [ ! -L "$st_d" ] || continue
+            st_name=${st_d##*/}
+            if [ "$DEST_BASE" = "$ROOT" ]; then
+                dirname_known "$st_name" || continue
+            fi
+            count_files "$st_d"
+            st_total=$((st_total + COUNT))
+            show "${st_d#"$ROOT"/}"
+            printf '  %-44s %6s\n' "$SHOWN" "$COUNT"
+        done
+        set -f
+        printf '  %-44s %6s\n' "total sorted" "$st_total"
+        count_files "$ROOT/$UNKNOWN_DIR"
+        printf '  %-44s %6s\n' "$UNKNOWN_DIR" "$COUNT"
+        count_files "$ROOT/$INBOX_DIR"
+        printf '  %-44s %6s\n' "$INBOX_DIR" "$COUNT"
+        count_files "$ROOT"
+        printf '  %-44s %6s\n' "not sorted yet (loose files)" "$COUNT"
+        return 0
+    fi
+
+    if [ -d "$JOURNAL_DIR" ]; then
+        set +f
+        set -- "$JOURNAL_DIR"/*.open "$JOURNAL_DIR"/*.journal "$JOURNAL_DIR"/*.partial "$JOURNAL_DIR"/*.undone
+        set -f
+    else
+        set --
+    fi
+    st_n=$#
+    while [ "$st_n" -gt 0 ]; do
+        [ ! -f "$1" ] || set -- "$@" "$1"
+        shift
+        st_n=$((st_n - 1))
+    done
+    st_out="0 0 0 0 0 0 0"
+    if [ "$#" -gt 0 ]; then
+        st_out=$(awk "$STATS_AWK" "$@") || st_out="0 0 0 0 0 0 0"
+    fi
+    # shellcheck disable=SC2086
+    set -- $st_out
+    printf 'History (%s)\n' "$JOURNAL_DIR"
+    printf '  %-28s %s\n' "transactions kept" "${1:-0}"
+    printf '  %-28s %s\n' "  can be undone" "${2:-0}"
+    printf '  %-28s %s\n' "  undone" "${3:-0}"
+    printf '  %-28s %s\n' "  partly undone" "${4:-0}"
+    printf '  %-28s %s\n' "  interrupted" "${5:-0}"
+    printf '  %-28s %s\n' "files moved" "${6:-0}"
+    printf '  %-28s %s\n' "files restored by undo" "${7:-0}"
+    st_ext=$(map_all | awk 'NF == 3 && !seen[$1]++ && $2 != "-" { n++; if ($3 == "user") u++ } END { printf "%d %d", n, u }') || st_ext="0 0"
+    printf 'Extensions\n'
+    printf '  %-28s %s\n' "registered" "${st_ext% *}"
+    printf '  %-28s %s\n' "  of which yours" "${st_ext#* }"
+}
+
+do_config() {
+    load_map
+    dc_ext=$(map_all | awk 'NF == 3 && $3 == "user" && !seen[$1]++ { n++ } END { printf "%d", n }') || dc_ext=0
+    dc_rules=0
+    if [ -f "$IGNORE_FILE" ] && [ -r "$IGNORE_FILE" ]; then
+        while IFS= read -r dc_line || [ -n "$dc_line" ]; do
+            trim "$dc_line"
+            case $TRIMMED in
+                '' | '#'*) ;;
+                *) dc_rules=$((dc_rules + 1)) ;;
+            esac
+        done < "$IGNORE_FILE"
+    fi
+    dc_state="defaults in use, file not created"
+    [ ! -f "$CONF_FILE" ] || dc_state="loaded"
+    printf '# %s %s - configuration in force (this output is valid %s syntax)\n' "$PROG" "$VERSION" "${CONF_FILE##*/}"
+    printf '#\n'
+    printf '# profile:     %s\n' "${PROFILE:-(default)}"
+    printf '# settings:    %s (%s)\n' "$CONF_FILE" "$dc_state"
+    printf '# extensions:  %s (%s of yours)\n' "$EXT_FILE" "$dc_ext"
+    printf '# exclusions:  %s (%s rule(s))\n' "$IGNORE_FILE" "$dc_rules"
+    printf '# history:     %s\n' "$JOURNAL_DIR"
+    dc_profiles=
+    if [ -d "$CONF_ROOT/profiles" ]; then
+        set +f
+        for dc_p in "$CONF_ROOT"/profiles/*; do
+            set -f
+            [ -d "$dc_p" ] || continue
+            show "${dc_p##*/}"
+            dc_profiles="$dc_profiles $SHOWN"
+        done
+        set -f
+    fi
+    printf '# profiles:   %s\n' "${dc_profiles:- (none; create one with: mkdir -p $CONF_ROOT/profiles/NAME)}"
+    printf '\n# yes: sort into DIR/%s/<ext>_<category>/   no: into DIR/<ext>_<category>/\n' "$SORTED_DIR"
+    printf 'use_sorted_dir = %s\n' "$CFG_USE_SORTED"
+    printf '\n# leave alone files modified less than this many seconds ago (0 = off)\n'
+    printf 'min_age_seconds = %s\n' "$CFG_MIN_AGE"
+    printf '\n# number of transactions kept for -H and -u\n'
+    printf 'history_keep = %s\n' "$CFG_KEEP"
+    printf '\n# desktop notification after each run (needs notify-send)\n'
+    printf 'notify = %s\n' "$CFG_NOTIFY"
+    printf '\n# auto, always or never\n'
+    printf 'color = %s\n' "$CFG_COLOR"
+}
+
+# ----------------------------------------------------------------------------
+# Duplicates (report only)
+# ----------------------------------------------------------------------------
+
+# dup_scan DIR RECURSE - write "size path" for every candidate to fd 4
+dup_scan() {
+    [ -d "$1" ] && [ ! -L "$1" ] && [ -r "$1" ] && [ -x "$1" ] || return 0
+    set +f
+    for dq_e in "$1"/*; do
+        set -f
+        [ "$INTERRUPTED" = 0 ] || break
+        [ ! -L "$dq_e" ] || continue
+        if [ -d "$dq_e" ]; then
+            [ "$2" = 1 ] || continue
+            dir_excluded "$dq_e" && continue
+            dup_scan "$dq_e" 1
+            continue
+        fi
+        [ -f "$dq_e" ] && [ -s "$dq_e" ] || continue
+        to_lower "${dq_e##*/}"
+        dq_ln=$LOWER
+        dq_lr=$dq_ln
+        if [ "$NEED_LREL" = 1 ]; then
+            to_lower "${dq_e#"$ROOT"/}"
+            dq_lr=$LOWER
+        fi
+        if match_any "$XN" "$dq_ln" || match_any "$XP" "$dq_lr"; then
+            continue
+        fi
+        if [ -n "$IN$IP" ] && ! match_any "$IN" "$dq_ln" && ! match_any "$IP" "$dq_lr"; then
+            continue
+        fi
+        if [ ! -r "$dq_e" ]; then
+            N_ERRORS=$((N_ERRORS + 1))
+            continue
+        fi
+        dq_size=$(wc -c < "$dq_e" 2>/dev/null) || continue
+        dq_size=${dq_size#"${dq_size%%[! ]*}"}
+        dq_size=${dq_size%%[!0-9]*}
+        is_number "$dq_size" 20 || continue
+        enc_path "$dq_e"
+        printf '%s %s\n' "$dq_size" "$ENC" >&4
+        N_SCANNED=$((N_SCANNED + 1))
+    done
+    set -f
+}
+
+# dup_flush - report the group collected in DG_LIST if at least two of its
+# files really have the same content (cmp), not just the same checksum
+dup_flush() {
+    [ "$DG_COUNT" -ge 2 ] || return 0
+    df_ifs=$IFS
+    IFS=$NL
+    df_first=
+    df_same=
+    df_n=0
+    for df_p in $DG_LIST; do
+        IFS=$df_ifs
+        dec_path "$df_p"
+        if [ -z "$df_first" ]; then
+            df_first=$DEC
+            df_same=$df_p$NL
+            df_n=1
+        elif cmp -s "$df_first" "$DEC"; then
+            df_same=$df_same$df_p$NL
+            df_n=$((df_n + 1))
+        fi
+        IFS=$NL
+    done
+    IFS=$df_ifs
+    [ "$df_n" -ge 2 ] || return 0
+    human_size "$DG_SIZE"
+    DUP_GROUPS=$((DUP_GROUPS + 1))
+    DUP_TOTALS="$DUP_TOTALS$df_n $DG_SIZE$NL"
+    printf '%s%s identical files%s, %s each:\n' "$C_BOLD" "$df_n" "$C_OFF" "$HUMAN"
+    IFS=$NL
+    for df_p in $df_same; do
+        IFS=$df_ifs
+        dec_path "$df_p"
+        show "${DEC#"$ROOT"/}"
+        printf '  %s\n' "$SHOWN"
+        IFS=$NL
+    done
+    IFS=$df_ifs
+}
+
+do_duplicates() {
+    open_target
+    load_map
+    load_rules
+    make_private_dir "$STATE_DIR"
+    DUP_A=$STATE_DIR/tmp.$$.sizes
+    DUP_B=$STATE_DIR/tmp.$$.candidates
+    DUP_C=$STATE_DIR/tmp.$$.sums
+    true > "$DUP_A" || die "cannot write $DUP_A"
+    exec 4>> "$DUP_A"
+
+    if [ "$RECURSIVE" = 1 ]; then
+        dup_scan "$ROOT" 1
+    else
+        dup_scan "$ROOT" 0
+        dup_scan "$ROOT/$INBOX_DIR" 0
+        dup_scan "$ROOT/$UNKNOWN_DIR" 0
+        if [ -d "$DEST_BASE" ]; then
+            set +f
+            for dd_d in "$DEST_BASE"/*; do
+                set -f
+                [ -d "$dd_d" ] && [ ! -L "$dd_d" ] || continue
+                dd_name=${dd_d##*/}
+                case $dd_name in
+                    "$INBOX_DIR" | "$UNKNOWN_DIR") continue ;;
+                esac
+                if [ "$DEST_BASE" = "$ROOT" ]; then
+                    dirname_known "$dd_name" || continue
+                fi
+                dup_scan "$dd_d" 0
+            done
+            set -f
+        fi
+    fi
+    exec 4>&-
+    [ "$INTERRUPTED" = 0 ] || return 1
+
+    # 1. only sizes that occur more than once can be duplicates
+    sort -n "$DUP_A" | awk '
+        { s = $1 + 0 }
+        NR > 1 && s == prev { if (!shown) print held; print; shown = 1; next }
+        { prev = s; held = $0; shown = 0 }' > "$DUP_B" || die "cannot write $DUP_B"
+
+    # 2. checksum of those
+    true > "$DUP_C" || die "cannot write $DUP_C"
+    while IFS= read -r dd_line || [ -n "$dd_line" ]; do
+        [ "$INTERRUPTED" = 0 ] || return 1
+        dec_path "${dd_line#* }"
+        dd_sum=$(cksum < "$DEC" 2>/dev/null) || continue
+        dd_sum=${dd_sum%% *}
+        is_number "$dd_sum" 12 || continue
+        printf '%s %s %s\n' "${dd_line%% *}" "$dd_sum" "${dd_line#* }" >> "$DUP_C"
+    done < "$DUP_B"
+
+    # 3. same size and checksum: compare the contents, report
+    sort -k1,1nr -k2,2n "$DUP_C" > "$DUP_B" || die "cannot write $DUP_B"
+    say "${C_BOLD}Duplicate files in $ROOT$C_OFF (compared $N_SCANNED file(s))"
+    DUP_GROUPS=0
+    DUP_TOTALS=
+    DG_KEY=
+    DG_LIST=
+    DG_COUNT=0
+    DG_SIZE=0
+    while IFS= read -r dd_line || [ -n "$dd_line" ]; do
+        [ "$INTERRUPTED" = 0 ] || return 1
+        dd_size=${dd_line%% *}
+        dd_rest=${dd_line#* }
+        dd_key="$dd_size ${dd_rest%% *}"
+        if [ "$dd_key" != "$DG_KEY" ]; then
+            dup_flush
+            DG_KEY=$dd_key
+            DG_LIST=
+            DG_COUNT=0
+            DG_SIZE=$dd_size
+        fi
+        DG_LIST=$DG_LIST${dd_rest#* }$NL
+        DG_COUNT=$((DG_COUNT + 1))
+    done < "$DUP_B"
+    dup_flush
+
+    if [ "$DUP_GROUPS" -eq 0 ]; then
+        printf 'No duplicates found.\n'
+    else
+        printf '%s' "$DUP_TOTALS" | awk '
+            { g++; extra += $1 - 1; bytes += ($1 - 1) * $2 }
+            END {
+                split("B KB MB GB TB", u, " "); i = 1
+                while (bytes >= 1024 && i < 5) { bytes /= 1024; i++ }
+                if (i == 1) size = sprintf("%d %s", bytes, u[i]); else size = sprintf("%.1f %s", bytes, u[i])
+                printf "\n%d group(s), %d redundant file(s), %s could be freed.\n", g, extra, size
+            }'
+        printf 'Nothing was changed: decide for yourself which copies to keep.\n'
+    fi
+    [ "$N_ERRORS" -eq 0 ] || warn "$N_ERRORS unreadable file(s) were not compared"
+    return 0
+}
+
+# ----------------------------------------------------------------------------
+# Command line
+# ----------------------------------------------------------------------------
+
+long_to_short() { # --NAME -> SHORT
+    case $1 in
+        --directory) SHORT=d ;;
+        --add) SHORT=a ;;
+        --edit) SHORT=e ;;
+        --remove) SHORT=r ;;
+        --list) SHORT=l ;;
+        --search) SHORT=s ;;
+        --exclude) SHORT=x ;;
+        --include | --only) SHORT=f ;;
+        --ignore-add) SHORT=i ;;
+        --ignore-remove) SHORT=I ;;
+        --ignore-list) SHORT=L ;;
+        --preview | --dry-run) SHORT=p ;;
+        --undo) SHORT=u ;;
+        --recursive) SHORT=R ;;
+        --history) SHORT=H ;;
+        --stats) SHORT=S ;;
+        --duplicates) SHORT=D ;;
+        --config) SHORT=c ;;
+        --profile) SHORT=P ;;
+        --notify) SHORT=n ;;
+        --quiet) SHORT=q ;;
+        --verbose) SHORT=V ;;
+        --version) SHORT=v ;;
+        --help) SHORT=h ;;
+        *) return 1 ;;
+    esac
+}
+
+opt_arity() { # LETTER -> ARITY (0, 1, 2 values, or "opt": optional ID)
+    case $1 in
+        d | r | s | x | f | i | I | P) ARITY=1 ;;
+        a | e) ARITY=2 ;;
+        u | H) ARITY=opt ;;
+        l | L | p | R | D | S | c | n | q | V | v | h) ARITY=0 ;;
+        *) return 1 ;;
+    esac
+}
+
+set_action() { # LETTER LABEL
+    if [ -n "$ACTION" ] && [ "$ACTION" != "$1" ]; then
+        usage_die "$ACTION_LABEL and $2 cannot be combined"
+    fi
     ACTION=$1
+    ACTION_LABEL=$2
 }
 
-main() {
-    init_paths
-
-    case ${1-} in
-        --help)
-            usage
-            exit 0
+apply_opt() { # LETTER VALUE1 VALUE2 LABEL
+    case $1 in
+        d)
+            [ "$HAVE_DIR" = 0 ] || usage_die "$4 given twice: one directory at a time"
+            ARG_DIR=$2
+            HAVE_DIR=1
             ;;
-        --version)
+        a | e)
+            set_action "$1" "$4"
+            ARG_EXT=$2
+            ARG_CAT=$3
+            ;;
+        r | s)
+            set_action "$1" "$4"
+            ARG_EXT=$2
+            ;;
+        i | I)
+            set_action "$1" "$4"
+            ARG_RULE=$2
+            ;;
+        u | H)
+            set_action "$1" "$4"
+            ARG_ID=$2
+            ;;
+        l | L | D | S | c) set_action "$1" "$4" ;;
+        x | f)
+            case $2 in
+                '') usage_die "$4 needs a pattern" ;;
+                *[[:cntrl:]]*) usage_die "$4: control characters are not allowed in a pattern" ;;
+            esac
+            if [ "$1" = x ]; then
+                CLI_X=$CLI_X$2$NL
+            else
+                CLI_F=$CLI_F$2$NL
+            fi
+            ;;
+        P)
+            case $2 in
+                '' | *[!A-Za-z0-9_-]* | -*) usage_die "invalid profile name '$2': use letters, digits, - and _" ;;
+            esac
+            [ "${#2}" -le 32 ] || usage_die "profile name too long"
+            PROFILE=$2
+            ;;
+        p) DRY_RUN=1 ;;
+        R) RECURSIVE=1 ;;
+        n) NOTIFY=1 ;;
+        q) QUIET=1 ;;
+        V) VERBOSE=1 ;;
+        v)
             printf '%s %s\n' "$PROG" "$VERSION"
             exit 0
             ;;
+        h) WANT_HELP=1 ;;
     esac
+}
 
-    while getopts ':d:a:e:r:s:lupqhV' opt; do
-        case $opt in
-            d)
-                set_action d
-                ARG_DIR=$OPTARG
+main() {
+    ACTION_LABEL=
+    while [ "$#" -gt 0 ]; do
+        m_arg=$1
+        shift
+        m_inline=
+        m_has_inline=0
+        m_long=0
+        m_label=
+        case $m_arg in
+            --)
+                [ "$#" -eq 0 ] || usage_die "unexpected argument: $1"
+                break
                 ;;
-            a | e | r | s)
-                set_action "$opt"
-                ARG_EXT=$OPTARG
+            --?*)
+                m_long=1
+                m_label=${m_arg%%=*}
+                long_to_short "$m_label" || usage_die "unknown option: $m_label"
+                m_queue=$SHORT
+                case $m_arg in
+                    *=*)
+                        m_inline=${m_arg#*=}
+                        m_has_inline=1
+                        ;;
+                esac
                 ;;
-            l | u) set_action "$opt" ;;
-            p) DRY_RUN=1 ;;
-            q) QUIET=1 ;;
-            h)
-                usage
-                exit 0
-                ;;
-            V)
-                printf '%s %s\n' "$PROG" "$VERSION"
-                exit 0
-                ;;
-            :) usage_die "option -$OPTARG requires an argument" ;;
-            *) usage_die "unknown option: -$OPTARG" ;;
+            -?*) m_queue=${m_arg#-} ;;
+            *) usage_die "unexpected argument: $m_arg" ;;
         esac
+        while [ -n "$m_queue" ]; do
+            m_c=${m_queue%"${m_queue#?}"}
+            m_queue=${m_queue#?}
+            [ "$m_long" = 1 ] || m_label=-$m_c
+            opt_arity "$m_c" || usage_die "unknown option: $m_label"
+            m_v1=
+            m_v2=
+            case $ARITY in
+                0)
+                    [ "$m_has_inline" = 0 ] || usage_die "option $m_label takes no value"
+                    ;;
+                1 | 2)
+                    if [ "$m_has_inline" = 1 ]; then
+                        m_v1=$m_inline
+                    elif [ "$m_long" = 0 ] && [ -n "$m_queue" ]; then
+                        m_v1=$m_queue
+                        m_queue=
+                    elif [ "$#" -gt 0 ]; then
+                        m_v1=$1
+                        shift
+                    else
+                        usage_die "option $m_label requires an argument"
+                    fi
+                    if [ "$ARITY" = 2 ]; then
+                        [ "$#" -gt 0 ] || usage_die "option $m_label requires two arguments: .EXT CATEGORY"
+                        m_v2=$1
+                        shift
+                    fi
+                    ;;
+                opt)
+                    if [ "$m_has_inline" = 1 ]; then
+                        m_v1=$m_inline
+                    elif [ -z "$m_queue" ] && [ "$#" -gt 0 ]; then
+                        case $1 in
+                            [0-9]*)
+                                m_v1=$1
+                                shift
+                                ;;
+                        esac
+                    fi
+                    ;;
+            esac
+            apply_opt "$m_c" "$m_v1" "$m_v2" "$m_label"
+        done
     done
-    shift $((OPTIND - 1))
 
+    init_paths
+    if [ "$WANT_HELP" = 1 ]; then
+        usage
+        exit 0
+    fi
+
+    if [ -z "$ACTION" ]; then
+        [ "$HAVE_DIR" = 1 ] || usage_die "nothing to do: give a directory with -d, or see -h"
+        ACTION=d
+    fi
     case $ACTION in
-        '') usage_die "nothing to do: give one of -d, -u, -a, -e, -r, -l, -s" ;;
-        a | e)
-            [ "$#" -eq 1 ] || usage_die "usage: $PROG -$ACTION .EXT CATEGORY"
-            ;;
-        *)
-            [ "$#" -eq 0 ] || usage_die "unexpected argument: $1"
-            ;;
+        d | D) [ "$HAVE_DIR" = 1 ] || usage_die "$ACTION_LABEL needs a directory: -d DIR" ;;
+        S | L) ;;
+        *) [ "$HAVE_DIR" = 0 ] || usage_die "-d cannot be combined with $ACTION_LABEL" ;;
     esac
     case $ACTION in
         d | u) ;;
-        *) [ "$DRY_RUN" = 0 ] || usage_die "-p only applies to -d and -u" ;;
+        *) [ "$DRY_RUN" = 0 ] || usage_die "-p only applies to sorting (-d) and undoing (-u)" ;;
     esac
+    case $ACTION in
+        d | D) ;;
+        *)
+            [ "$RECURSIVE" = 0 ] || usage_die "-R only applies to -d and -D"
+            [ -z "$CLI_X$CLI_F" ] || usage_die "-x and -f only apply to -d and -D"
+            ;;
+    esac
+    [ "$QUIET" = 0 ] || [ "$VERBOSE" = 0 ] || usage_die "-q and -V cannot be combined"
+
+    load_config
+    init_colors
+    if [ -n "$PROFILE" ] && [ ! -d "$CONF_DIR" ]; then
+        case $ACTION in
+            d | D | S | L) die "profile '$PROFILE' does not exist (create it with: mkdir -p $CONF_DIR)" ;;
+        esac
+    fi
 
     trap cleanup EXIT
     trap 'INTERRUPTED=1' INT TERM HUP PIPE
@@ -1279,18 +3286,31 @@ main() {
             ;;
         a)
             require_not_root
-            do_add "$1"
+            do_add
             ;;
         e)
             require_not_root
-            do_edit "$1"
+            do_edit
             ;;
         r)
             require_not_root
             do_remove
             ;;
+        i)
+            require_not_root
+            do_ignore_add
+            ;;
+        I)
+            require_not_root
+            do_ignore_remove
+            ;;
         l) do_list ;;
         s) do_show ;;
+        L) do_ignore_list ;;
+        H) do_history ;;
+        S) do_stats ;;
+        D) do_duplicates ;;
+        c) do_config ;;
     esac
     main_rc=$?
 
