@@ -1,0 +1,545 @@
+======================================================================
+  autosort 3.4.0 - USER MANUAL
+  Sort the files of a folder safely. Everything can be undone.
+======================================================================
+
+  CONTENTS
+
+    1.  What autosort does
+    2.  The three commands you need
+    3.  Preview first (-p)
+    4.  Sort (-d)
+    5.  Undo (-u)
+    6.  Sort by date, name or size (-b)
+    7.  Sub-folders too (-R)
+    8.  Leave some files alone (-x) / sort only some files (-f)
+    9.  Rules that always apply (-i, -I, -L, .autosortignore)
+    10. Extensions: add, change, remove, list (-a, -e, -r, -l, -s)
+    11. History (-H)
+    12. Reports: duplicates, statistics, configuration (-D, -S, -c)
+    13. The drop folder 01_inbox and the folder 99_unknown
+    14. Settings (autosort.conf)
+    15. Profiles (-P)
+    16. Other options (-q, -V, -n, -v, -h, --self-test)
+    17. What autosort never touches
+    18. Messages you may see, and what to do
+    19. Exit status (for scripts)
+    20. Quick reference
+
+  HOW TO READ THE EXAMPLES
+
+    Lines that start with "$" are commands you type (without the "$").
+    The examples use Linux paths:
+
+        $ autosort -d ~/Downloads
+
+    On Windows type the same options with a Windows path:
+
+        autosort.exe -d %USERPROFILE%\Downloads
+
+    If autosort is not installed, run it from its folder:
+    "./autosort" on Linux, "autosort.exe" on Windows.
+
+
+----------------------------------------------------------------------
+ 1. WHAT AUTOSORT DOES
+----------------------------------------------------------------------
+
+  Before:                        After:
+
+    Downloads/                     Downloads/
+      report.pdf                     00_sorted/
+      song.mp3                         jpg_images/photo.jpg
+      photo.jpg                        mp3_audio/song.mp3
+      notes                            pdf_documents/report.pdf
+      data.xyz                       99_unknown/
+      Personal/diary.txt               data.xyz
+                                       notes
+                                     Personal/diary.txt
+
+  * Files with a known extension go to 00_sorted/<type>/.
+  * Files with no extension, or an unknown one, go to 99_unknown/.
+  * Your own folders (Personal/) are not touched.
+  * Nothing is ever overwritten, copied, deleted or changed.
+    If a name is already taken, the file is called name_1, name_2, ...
+
+
+----------------------------------------------------------------------
+ 2. THE THREE COMMANDS YOU NEED
+----------------------------------------------------------------------
+
+    $ autosort -p -d ~/Downloads      1. look: what WOULD happen?
+    $ autosort -d ~/Downloads         2. do it
+    $ autosort -u                     3. changed your mind? put it back
+
+
+----------------------------------------------------------------------
+ 3. PREVIEW FIRST (-p)
+----------------------------------------------------------------------
+
+  -p shows what would happen and changes nothing.
+
+    $ autosort -p -d ~/Downloads
+
+    Preview of /home/ana/Downloads - nothing will be changed
+      unknown   data.xyz -> 99_unknown/data.xyz
+      unknown   notes -> 99_unknown/notes
+      sorted    photo.jpg -> 00_sorted/jpg_images/photo.jpg
+      sorted    report.pdf -> 00_sorted/pdf_documents/report.pdf
+      sorted    song.mp3 -> 00_sorted/mp3_audio/song.mp3
+
+    Transaction: (preview)
+    Directory:   /home/ana/Downloads
+    Scanned:     5
+    Would move:  5 (3 sorted, 2 unknown)
+    Skipped:     0 (0 excluded by a rule, 0 protected)
+    Errors:      0
+    Status:      COMPLETED
+
+  -p works with every sorting option (-R, -x, -f, -b) and with -u.
+
+
+----------------------------------------------------------------------
+ 4. SORT (-d)
+----------------------------------------------------------------------
+
+    $ autosort -d ~/Downloads
+
+    ...
+    Moved:       5 (3 sorted, 2 unknown)
+    Errors:      0
+    Status:      COMPLETED
+    Undo with:   autosort -u
+
+  Run it again whenever new files arrive. Files that are already
+  sorted stay where they are.
+
+  Note: a file that was changed in the last 5 seconds is skipped
+  ("may still be written"). Run autosort again a moment later.
+
+
+----------------------------------------------------------------------
+ 5. UNDO (-u)
+----------------------------------------------------------------------
+
+  Undo the last sort:
+
+    $ autosort -u
+
+    Undoing transaction 20261205-165906-001 in /home/ana/Downloads
+      restored  00_sorted/pdf_documents/report.pdf -> report.pdf
+      restored  00_sorted/mp3_audio/song.mp3 -> song.mp3
+      ...
+    Restored 5 file(s); 0 already in place, 0 left where they are.
+
+  See what an undo would do, without doing it:
+
+    $ autosort -p -u
+
+  Undo an older sort (find its ID with "autosort -H", chapter 11):
+
+    $ autosort -u 20261205-165906-001
+
+  Good to know:
+  * A file is put back only if it is still the file that was sorted.
+    A file you edited, replaced or moved since stays where it is and
+    is listed as "kept". Nothing is overwritten.
+  * If something was "kept", fix the cause and type "autosort -u"
+    again: it continues where it stopped.
+  * The empty folders (00_sorted/pdf_documents, ...) stay. They are
+    harmless and are used again by the next sort.
+
+
+----------------------------------------------------------------------
+ 6. SORT BY DATE, NAME OR SIZE (-b)
+----------------------------------------------------------------------
+
+  Normally the extension decides the folder. -b chooses something else:
+
+    $ autosort -d ~/Downloads -b date     by month of the last change
+    $ autosort -d ~/Downloads -b name     by first letter of the name
+    $ autosort -d ~/Downloads -b size     by size
+    $ autosort -d ~/Downloads -b type     by extension (the default)
+
+  Folders that are created in 00_sorted/:
+
+    -b date    date_2026_12        (year_month, your local time)
+               date_unknown        (a file with an impossible date)
+
+    -b name    name_a ... name_z   (first letter; A and a are the same)
+               name_0_9            (starts with a digit)
+               name_other          (anything else: _  -  accents ...)
+
+    -b size    size_0_empty        (0 bytes)
+               size_1_under_1mb    (less than 1 MB)
+               size_2_under_100mb  (less than 100 MB)
+               size_3_under_1gb    (less than 1 GB)
+               size_4_1gb_or_more
+
+  Example:
+
+    $ autosort -p -d ~/Downloads -b date
+      sorted    report.pdf -> 00_sorted/date_2026_12/report.pdf
+      sorted    old.txt -> 00_sorted/date_2019_03/old.txt
+
+  Good to know:
+  * Preview, undo and all other options work the same with -b.
+  * Files already inside 00_sorted are not sorted again. To arrange
+    them differently: undo first, then sort with another -b.
+
+        $ autosort -u
+        $ autosort -d ~/Downloads -b date
+
+
+----------------------------------------------------------------------
+ 7. SUB-FOLDERS TOO (-R)
+----------------------------------------------------------------------
+
+  Without -R only the files directly in the folder are sorted.
+  With -R the files inside its sub-folders are taken too:
+
+    $ autosort -p -R -d ~/Downloads
+    $ autosort -R -d ~/Downloads
+
+  Protect a folder from -R with -x (note the "/" at the end):
+
+    $ autosort -R -d ~/Downloads -x "Personal/"
+
+  -R never enters hidden folders, software projects (folders with
+  .git, Makefile, package.json, ...) or folders on another disk.
+
+
+----------------------------------------------------------------------
+ 8. LEAVE SOME FILES ALONE (-x) / SORT ONLY SOME FILES (-f)
+----------------------------------------------------------------------
+
+  -x PATTERN   do not touch files that match (can be repeated)
+  -f PATTERN   sort ONLY files that match   (can be repeated)
+
+    $ autosort -d ~/Downloads -x "*.iso"            all but ISO images
+    $ autosort -d ~/Downloads -x "*.iso" -x "*.zip"
+    $ autosort -d ~/Downloads -f "*.pdf"            only PDF files
+    $ autosort -d ~/Downloads -f "*.cbr" -f "*.cbz" only comics
+    $ autosort -d ~/Downloads -f "*.pdf" -x "important*"
+
+  Patterns (always inside quotes):
+
+    "manual.pdf"       one file name
+    "*.pdf" or ".pdf"  an extension
+    "backup_*"         * = any text, ? = one character, [abc] = a, b or c
+    "Personal/"        a folder (with / at the end)
+    "01_inbox/*.iso"   a path inside the folder
+
+  Upper and lower case do not matter. -x always wins over -f.
+
+
+----------------------------------------------------------------------
+ 9. RULES THAT ALWAYS APPLY (-i, -I, -L, .autosortignore)
+----------------------------------------------------------------------
+
+  -x is for one run. To protect something every time:
+
+    $ autosort -i "passwords.txt"      never touch this file again
+    $ autosort -i "*.iso"              never touch ISO images
+    $ autosort -i "Personal/"          never enter this folder
+    $ autosort -I "passwords.txt"      remove that rule again
+    $ autosort -L                      list all rules
+    $ autosort -L -d ~/Downloads       ... and those of this folder
+
+  Rules for ONE folder only: create a text file named .autosortignore
+  inside it, one pattern per line:
+
+    # ~/Downloads/.autosortignore
+    *.iso
+    keep_this.pdf
+    Projects/
+
+  With -R every sub-folder may have its own .autosortignore; it
+  applies to that sub-folder and everything inside it.
+
+
+----------------------------------------------------------------------
+ 10. EXTENSIONS: ADD, CHANGE, REMOVE, LIST (-a, -e, -r, -l, -s)
+----------------------------------------------------------------------
+
+  autosort knows hundreds of extensions. An unknown one is reported:
+
+    Unregistered extensions: .xyz (1)
+      Register one with 'autosort -a .xyz <category>' ...
+
+  Add it (the folder will be called xyz_data):
+
+    $ autosort -a .xyz data
+    registered: .xyz -> xyz_data
+
+    $ autosort -d ~/Downloads      files in 99_unknown with that
+                                   extension are now sorted too
+
+  Other commands:
+
+    $ autosort -s pdf              where does .pdf go?
+    .pdf -> 00_sorted/pdf_documents (built-in)
+
+    $ autosort -e .xyz models      change the category of .xyz
+    $ autosort -r .xyz             remove .xyz (goes to 99_unknown again)
+    $ autosort -l                  list all extensions
+
+  A category may use lower-case letters, digits and "_" only.
+
+
+----------------------------------------------------------------------
+ 11. HISTORY (-H)
+----------------------------------------------------------------------
+
+    $ autosort -H
+
+    TRANSACTION          DATE                 MOVED ... STATUS     DIRECTORY
+    20261205-165906-001  2026-12-05 16:59:06      5 ... COMPLETED  /home/ana/Downloads
+
+    $ autosort -H 20261205-165906-001        details of one sort
+    $ autosort -H 20261205-165906-001 -V     ... with every file
+
+  STATUS:
+    COMPLETED       finished
+    INTERRUPTED     stopped early (Ctrl-C, crash); what was done is
+                    recorded and can be undone
+    UNDONE          put back completely
+    PARTLY UNDONE   some files could not be put back; "autosort -u"
+                    continues
+    NEEDS REVIEW    autosort could not find out what happened to a
+                    file (very rare: a crash at the wrong moment).
+                    "autosort -H ID -V" shows the two places to look at.
+
+
+----------------------------------------------------------------------
+ 12. REPORTS: DUPLICATES, STATISTICS, CONFIGURATION (-D, -S, -c)
+----------------------------------------------------------------------
+
+  Find files with the same content (nothing is changed or deleted):
+
+    $ autosort -D -d ~/Downloads
+    $ autosort -D -R -d ~/Downloads        sub-folders too
+
+    2 identical files, 2 B each:
+      report.pdf
+      copy.pdf
+    1 group(s), 1 redundant file(s), 2 B could be freed.
+
+  How many files are in each folder:
+
+    $ autosort -S -d ~/Downloads
+
+  Numbers about the history:
+
+    $ autosort -S
+
+  Show the settings and where the files of autosort are stored:
+
+    $ autosort -c
+
+
+----------------------------------------------------------------------
+ 13. THE DROP FOLDER 01_inbox AND THE FOLDER 99_unknown
+----------------------------------------------------------------------
+
+  01_inbox   Optional. Create a folder with this name inside the
+             folder you sort and drop files into it: they are sorted
+             together with the others.
+
+                 $ mkdir ~/Downloads/01_inbox
+
+  99_unknown Files without an extension or with an unknown one. After
+             you register the extension (-a), the next sort moves them
+             to their folder.
+
+
+----------------------------------------------------------------------
+ 14. SETTINGS (autosort.conf)
+----------------------------------------------------------------------
+
+  Linux:    ~/.config/autosort/autosort.conf
+  Windows:  %APPDATA%\autosort\autosort.conf
+
+  The file is optional. One setting per line, "name = value":
+
+    use_sorted_dir  = yes     no: folders directly in the folder,
+                              without 00_sorted
+    min_age_seconds = 5       skip files changed in the last N seconds
+                              (0 = do not wait)
+    history_keep    = 50      finished sorts kept for -H and -u
+    durable         = yes     yes / strict (slower, Linux only) / no
+    checksum        = auto    auto / always / never (proof for undo)
+    new_folders     = private private / inherit
+    notify          = no      yes: desktop message when done (Linux)
+    color           = auto    auto / always / never
+
+  Easiest way to create it: save the output of -c and edit it.
+
+    $ mkdir -p ~/.config/autosort
+    $ autosort -c > ~/.config/autosort/autosort.conf
+
+  A wrong setting stops autosort with the file name and line number.
+
+
+----------------------------------------------------------------------
+ 15. PROFILES (-P)
+----------------------------------------------------------------------
+
+  A profile is a second set of settings, extensions and rules.
+
+  Create the folder (Linux):
+
+    $ mkdir -p ~/.config/autosort/profiles/work
+
+  (Windows: %APPDATA%\autosort\profiles\work)
+
+  Put an autosort.conf in it if you want, then use it with -P:
+
+    $ autosort -P work -d ~/WorkFiles
+    $ autosort -P work -e .dwg drawings     (changes it for "work" only)
+    $ autosort -P work -c
+
+
+----------------------------------------------------------------------
+ 16. OTHER OPTIONS
+----------------------------------------------------------------------
+
+    -q            quiet: only problems are shown
+    -V            verbose: more detail about what was left alone
+    -n            desktop notification when done (Linux)
+    -v            version
+    -h            help
+    --self-test   check that the program works on this computer
+
+    $ autosort -q -d ~/Downloads
+    $ autosort -V -p -d ~/Downloads
+
+  Short options can be joined, and every option has a long name:
+
+    $ autosort -pR -d ~/Downloads
+    $ autosort --preview --recursive --directory ~/Downloads --by date
+
+
+----------------------------------------------------------------------
+ 17. WHAT AUTOSORT NEVER TOUCHES
+----------------------------------------------------------------------
+
+  Files:
+  * hidden files (names that start with ".")
+  * links, and files with more than one name (hard links)
+  * downloads in progress (*.part, *.crdownload, ...) and the file
+    that belongs to them
+  * files changed in the last few seconds
+  * files that another program is using
+  * (Linux) files that belong to another user
+  * files that match one of your rules
+
+  Folders it refuses to sort:
+  * the root of a disk, system folders, your home folder itself
+  * hidden folders
+  * software projects (.git, Makefile, package.json, ...)
+  * its own folders (00_sorted/..., 99_unknown)
+
+  Sort a normal folder such as Downloads, Desktop or Documents/Scans.
+
+
+----------------------------------------------------------------------
+ 18. MESSAGES YOU MAY SEE, AND WHAT TO DO
+----------------------------------------------------------------------
+
+  "skipped ... (modified less than 5s ago, may still be written)"
+      Wait a few seconds and run autosort again.
+
+  "skipped ... (open in another program)"
+      Close the program that uses the file, then run autosort again.
+
+  "skipped ... (it has more than one name (hard links))"
+      Normal. Such files are left alone on purpose.
+
+  "skipped ... (its folder is private: moving it would let other
+   users reach it)"
+      The file is in a folder only you can open, and the destination
+      is open to others. Move it by hand if that is what you want.
+
+  "refusing to work on ..."
+      The folder is protected (chapter 17). Choose another folder.
+
+  "refusing to use ...: other users ... can modify it"
+      Somebody else could change the settings of autosort. Make the
+      named file or folder yours alone (Linux: chmod go-w PATH).
+
+  "kept ... (changed since it was sorted ...)"   (during undo)
+      The file is not the same any more. It stays where it is.
+
+  "kept ... (... exists again)"                  (during undo)
+      Another file has the old name now. Rename or move that file,
+      then type "autosort -u" again.
+
+  "another autosort is running"
+      Wait until the other one has finished.
+
+  "recovered the interrupted transaction ..."
+      The last run was cut off (crash, power failure). autosort has
+      repaired its record; nothing was lost. You can undo it with the
+      command shown.
+
+  "Unconfirmed: 1" / exit status 3
+      autosort could not find out what happened to one file. Look at
+      the places shown by "autosort -H ID -V".
+
+
+----------------------------------------------------------------------
+ 19. EXIT STATUS (FOR SCRIPTS)
+----------------------------------------------------------------------
+
+    0     everything done
+    1     an error, or something had to be left alone
+    2     wrong command line
+    3     the fate of a file could not be established - look at it
+    130   interrupted with Ctrl-C
+
+
+----------------------------------------------------------------------
+ 20. QUICK REFERENCE
+----------------------------------------------------------------------
+
+  SORT
+    autosort -p -d DIR             preview (changes nothing)
+    autosort -d DIR                sort by extension
+    autosort -d DIR -b date        sort by month
+    autosort -d DIR -b name        sort by first letter
+    autosort -d DIR -b size        sort by size
+    autosort -d DIR -R             sub-folders too
+    autosort -d DIR -x "*.iso"     all but these
+    autosort -d DIR -f "*.pdf"     only these
+
+  UNDO AND HISTORY
+    autosort -u                    undo the last sort
+    autosort -p -u                 preview the undo
+    autosort -u ID                 undo the sort with this ID
+    autosort -H                    list the sorts
+    autosort -H ID -V              show one sort, with every file
+
+  RULES
+    autosort -i "PATTERN"          always leave these alone
+    autosort -I "PATTERN"          remove that rule
+    autosort -L [-d DIR]           list the rules
+
+  EXTENSIONS
+    autosort -a .EXT CATEGORY      add
+    autosort -e .EXT CATEGORY      change
+    autosort -r .EXT               remove
+    autosort -s .EXT               where does it go?
+    autosort -l                    list all
+
+  REPORTS
+    autosort -D -d DIR [-R]        duplicate files
+    autosort -S [-d DIR]           statistics
+    autosort -c                    settings and where they are stored
+
+  OTHER
+    -P NAME   use a profile        -q   quiet        -V   verbose
+    -n   notify                    -v   version      -h   help
+    --self-test
+
+======================================================================
